@@ -82,15 +82,25 @@ async def _guard(tool: str, *args, **kwargs) -> dict:
 
 @mcp.tool(title='Search packages', annotations=ToolAnnotations(title='Search packages', **_READ))
 async def search(query: str = "", toolchain: Optional[str] = None, license: Optional[str] = None,
-                 owner: Optional[str] = None, limit: int = 20) -> SearchResult:
+                 owner: Optional[str] = None, limit: int = 20,
+                 match: str = "word") -> SearchResult:
     """Needs a `query` OR at least one filter; an empty query with no filter is refused.
 
-    Packages whose name, description or keywords contain EVERY word of `query`
-    (case-insensitive substring), ranked by stars. Optional exact filters: `toolchain` of the
-    latest version ('v4.35.0'), SPDX `license`, `owner`. `truncated` counts results beyond
-    `limit`."""
+    Packages whose name, description or keywords contain EVERY term of `query`
+    (case-insensitive), ranked by stars. Terms split on spaces.
+
+    `match`: 'word' (default) matches a term only where a word starts; a hyphen counts as part
+    of a word. So 'valuation' finds 'valuations' but not 'evaluation', and 'modal' does not match
+    'multi-modal'. 'substring' matches anywhere, ranks word-start hits first, and tags each
+    result `matched_at`.
+
+    ⚠ NO STEMMING OR VARIANTS. 'fixpoint' will not find 'fixed point', and 'fixed point' (two
+    terms) will not find 'fixpoint'. Try the spellings yourself.
+
+    Optional exact filters: `toolchain` of the latest version ('v4.35.0'), SPDX `license`,
+    `owner`. `truncated` counts results beyond `limit`."""
     return await _guard("search", query, toolchain=toolchain, license=license, owner=owner,
-                        limit=limit)
+                        limit=limit, match=match)
 
 
 @mcp.tool(title='Get one package', annotations=ToolAnnotations(title='Get one package', **_READ))

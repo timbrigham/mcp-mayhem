@@ -15,6 +15,7 @@ class Result(TypedDict):
 
 
 class SearchResult(Result, total=False):
+    match: str
     total: int
     truncated: int
     results: list[dict[str, Any]]
@@ -33,6 +34,7 @@ class PackageResult(Result, total=False):
     builds_total: int
     builds_latest: list[dict[str, Any]]
     readme_note: str
+    schema_warning: str
     index: dict[str, Any]
 
 
@@ -72,6 +74,7 @@ class StatusResult(Result, total=False):
     packages_with_builds: int
     schema_versions: dict[str, int]
     schema_warnings: list[str]
+    schema_flagged_packages: list[str]
     loaded_at: str
     packages: int
     aliases: int

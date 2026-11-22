@@ -37,6 +37,18 @@ from typing import Optional
 DEFAULT_ROOT = r"C:\Workspace\reservoir-index"
 MAX_ALIAS_HOPS = 8
 KNOWN_SCHEMA = (1, 2)               # reservoir-index schemaVersion 1.2.x, measured 2026-11-22
+MATCH_MODES = ("word", "substring")
+
+
+def _word_start(term: str):
+    """A term matches where a WORD STARTS: not preceded by a letter, digit, `_` or `-`.
+
+    ⚠ Requested by a prior-art trial 2026-11-22: plain substring matching returned 4 of 5
+    "valuation" hits from "evaluation", and "modal" matched "multi-modal". The hyphen counts as
+    part of a word on purpose, for exactly that second case. The END is left open, so a plural or
+    suffix still matches ("valuation" finds "valuations"); there is no other stemming.
+    """
+    return re.compile(r"(?<![a-z0-9_\-])" + re.escape(term))
 
 
 class ReservoirError(Exception):
@@ -183,10 +195,13 @@ class Index:
             builds, bdoc = bdoc, {"schemaVersion": None}
         else:
             builds = bdoc.get("data") or []
+        off = set()
         for doc in (meta, vdoc, bdoc):
             if doc:
                 v = str(doc.get("schemaVersion"))
                 self.schema_versions[v] = self.schema_versions.get(v, 0) + 1
+                if schema_warnings({v: 1}):
+                    off.add(v)
         latest = versions[0] if versions else {}
         repos = [norm_url(s.get("repoUrl")) for s in meta.get("sources") or []]
         repos += [norm_url(s.get("gitUrl")) for s in meta.get("sources") or []]
@@ -196,7 +211,7 @@ class Index:
         self.packages[key] = {
             "key": key, "meta": meta, "versions": versions, "builds": builds,
             "latest": latest, "toolchain": norm_toolchain(latest.get("toolchain")),
-            "repos": repos, "haystack": haystack,
+            "repos": repos, "haystack": haystack, "schema_off": sorted(off),
             "stars": meta.get("stars") if isinstance(meta.get("stars"), int) else 0,
         }
         for r in repos:
@@ -283,20 +298,34 @@ class Index:
     def card(self, p: dict) -> dict:
         m = p["meta"]
         srcs = m.get("sources") or [{}]
-        return {"fullName": m.get("fullName") or p["key"], "description": m.get("description"),
-                "stars": p["stars"], "license": m.get("license"),
-                "toolchain": p["latest"].get("toolchain"),
-                "latest_version": p["latest"].get("version"), "latest_date": p["latest"].get("date"),
-                "repoUrl": srcs[0].get("repoUrl"), "builds": len(p["builds"])}
+        out = {"fullName": m.get("fullName") or p["key"], "description": m.get("description"),
+               "stars": p["stars"], "license": m.get("license"),
+               "toolchain": p["latest"].get("toolchain"),
+               "latest_version": p["latest"].get("version"), "latest_date": p["latest"].get("date"),
+               "repoUrl": srcs[0].get("repoUrl"), "builds": len(p["builds"])}
+        if p.get("schema_off"):
+            out["schema_warning"] = schema_note(p)
+        return out
+
+
+def schema_note(p: dict) -> str:
+    return (f"this package's files carry schemaVersion {', '.join(p['schema_off'])}, not "
+            f"{KNOWN_SCHEMA[0]}.{KNOWN_SCHEMA[1]}.x, so its fields may mean something else")
 
 
 def summary(idx: Index) -> dict:
-    """What every answer was computed from: an index that is replaced in place must say which."""
+    """What every answer was computed from: an index that is replaced in place must say which.
+
+    ⚠ The index-wide schema warning is NOT here any more; it is in status(). Callers asked
+    (2026-11-22, a prior-art trial): 3 files of one package rode on every answer. A package
+    carrying an off-schema file now says so on its OWN result (`schema_warning`), which is where
+    a reader can act on it, and `schema_flagged` counts them so the fact is never hidden."""
+    flagged = sum(1 for p in idx.packages.values() if p.get("schema_off"))
     out = {"source": idx.source.get("repo") or idx.source.get("path"),
            "loaded_at": idx.loaded_at, "packages": len(idx.packages),
            "aliases": len(idx.aliases), "skipped": len(idx.skipped)}
-    if idx.schema_warnings:
-        out["schema_warnings"] = idx.schema_warnings
+    if flagged:
+        out["schema_flagged"] = flagged
     return out
 
 
@@ -388,25 +417,42 @@ class Store:
     # -- the tools --------------------------------------------------------------------------
     def search(self, query: str = "", toolchain: Optional[str] = None,
                license: Optional[str] = None, owner: Optional[str] = None,
-               limit: int = 20) -> dict:
+               limit: int = 20, match: str = "word") -> dict:
         idx = self.get()
         terms = [t for t in (query or "").lower().split() if t]
         tc = norm_toolchain(toolchain)
         lic = (license or "").strip().lower() or None
         own = (owner or "").strip().lower() or None
+        if match not in MATCH_MODES:
+            raise ReservoirError(f"match={match!r} is not a mode",
+                                 f"pass match as one of {list(MATCH_MODES)}: 'word' (default) "
+                                 f"matches a term only where a word starts, so 'valuation' finds "
+                                 f"'valuations' but not 'evaluation'; 'substring' matches anywhere")
         if not (terms or tc or lic or own):
             raise ReservoirError("search needs a query or at least one filter",
                                  "pass query='<words>' (all must match name, description or "
                                  "keywords), or a toolchain / license / owner filter")
-        hits = [p for p in idx.packages.values()
-                if all(t in p["haystack"] for t in terms)
-                and (tc is None or p["toolchain"] == tc)
-                and (lic is None or str(p["meta"].get("license") or "").lower() == lic)
-                and (own is None or p["key"].split("/", 1)[0] == own)]
-        hits.sort(key=lambda p: (-p["stars"], p["key"]))
+        starts = [_word_start(t) for t in terms]
+        hits = []
+        for p in idx.packages.values():
+            if not ((tc is None or p["toolchain"] == tc)
+                    and (lic is None or str(p["meta"].get("license") or "").lower() == lic)
+                    and (own is None or p["key"].split("/", 1)[0] == own)):
+                continue
+            at_word = all(rx.search(p["haystack"]) for rx in starts)
+            if at_word or (match == "substring" and all(t in p["haystack"] for t in terms)):
+                hits.append((p, at_word))
+        # In `substring` mode a word-start hit ranks above a mid-word one, stars within each.
+        hits.sort(key=lambda h: (not h[1], -h[0]["stars"], h[0]["key"]))
         limit = max(0, int(limit))
-        return {"total": len(hits), "truncated": max(0, len(hits) - limit),
-                "results": [idx.card(p) for p in hits[:limit]], "index": summary(idx)}
+        results = []
+        for p, at_word in hits[:limit]:
+            c = idx.card(p)
+            if match == "substring":
+                c["matched_at"] = "word" if at_word else "mid-word"
+            results.append(c)
+        return {"total": len(hits), "truncated": max(0, len(hits) - limit), "match": match,
+                "results": results, "index": summary(idx)}
 
     def get_package(self, name: str, versions_limit: int = 20) -> dict:
         idx = self.get()
@@ -421,6 +467,7 @@ class Store:
                 "builds_total": len(p["builds"]), "builds_latest": p["builds"][:5],
                 "readme_note": "readme text is not in the index; latest.readmeFile names the file "
                                "in the repo at latest.revision",
+                **({"schema_warning": schema_note(p)} if p.get("schema_off") else {}),
                 "index": summary(idx)}
 
     def dependents(self, name: str, include_transitive: bool = False, limit: int = 100) -> dict:
@@ -481,7 +528,10 @@ class Store:
         return {"root": str(self.root), **summary(idx), "source_detail": idx.source,
                 "packages_with_builds": sum(1 for p in idx.packages.values() if p["builds"]),
                 "schema_versions": idx.schema_versions,
-                "schema_warnings": idx.schema_warnings, "load_seconds": idx.load_seconds,
+                "schema_warnings": idx.schema_warnings,
+                "schema_flagged_packages": sorted(k for k, p in idx.packages.items()
+                                                  if p.get("schema_off")),
+                "load_seconds": idx.load_seconds,
                 "reloads": self.reloads, "skipped_entries": idx.skipped,
                 "unresolved_dependency_entries": idx.unresolved_deps,
                 "freshness": "reloaded automatically when an entry is added, removed or renamed at "

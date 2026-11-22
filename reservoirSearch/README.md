@@ -23,6 +23,15 @@ so absence here is not absence from Reservoir.**
 
 ## Matching rules
 
+- **Search matches where a word starts, by default** (`match='word'`). A hyphen counts as part of a
+  word, so `modal` does not match `multi-modal`, and `valuation` finds `valuations` but not
+  `evaluation`. `match='substring'` matches anywhere, ranks word-start hits first and tags each
+  result `matched_at`. There is **no stemming**: `fixpoint` will not find `fixed point`. Measured
+  on the local index 2026-11-22: `valuation` gives 1 result by word, 5 by substring (4 mid-word).
+- **Schema warnings ride on the package they concern.** A result or `get_package` for a package
+  with off-schema files carries `schema_warning`; every answer's `index.schema_flagged` counts
+  such packages, and `status()` lists them with the index-wide `schema_warnings`.
+
 - **Dependencies resolve in four steps, and every edge says which (`matched_by`):**
   1. `url`: the dependency's repository, normalised (case, scheme, a trailing `/` or `.git`, and
      `git@host:owner/repo` all collapse to `host/owner/repo`).
@@ -71,8 +80,9 @@ package directory is not detected; call `reload()` after such an edit.
 ## Schema and bad entries
 
 Every file's `schemaVersion` is counted (`status().schema_versions`). Any MAJOR.MINOR other than
-1.2 is reported in `schema_warnings`, on `status()` and on every answer's `index` block. It warns
-rather than failing, and it is never silent. The official index on 2026-11-22: 2,859 files at
+1.2 is reported in `status().schema_warnings`, on the affected package's own results, and as a
+count in every answer's `index.schema_flagged`. It warns rather than failing, and it is never
+silent. The official index on 2026-11-22: 2,859 files at
 1.2.0 and 3 at 1.0.0 (`leanprover/leanbv`).
 
 A package that fails to parse is listed in `status().skipped_entries` and left out; it never stops
