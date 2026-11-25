@@ -35,7 +35,15 @@ _VERDICTS = set(schema.VERDICTS)
 
 
 class Ledger:
-    def __init__(self, data_path=None, *, policy_path=None, required_path=None):
+    def __init__(self, data_path=None, *, policy_path=None, required_path=None,
+                 human_route: bool = False):
+        # ⛔⛔ THE ONE SWITCH THAT LETS A `signature` OR `override` RECORD BE WRITTEN. Only
+        # signApprove (:8015, registered for one project, every call behind an ask rule) sets
+        # it, after the human has approved the exact payload. See `schema.HUMAN_ONLY_HOWS`.
+        # ⚠ It is a constructor argument and never an environment variable: an env flag would
+        # be one `set` away for any process that can start a server, and the point is that the
+        # :8011 process — the one every session can reach — has no code path that sets it.
+        self.human_route = bool(human_route)
         self.data_path = Path(data_path or os.environ.get(
             "ZPLEDGER_DATA", Path(__file__).resolve().parents[1] / "data" / "records.jsonl"))
         # ⚠ Config failure is not fatal at construction — it is a SERVED state.
@@ -133,8 +141,36 @@ class Ledger:
 
     # -- writing ---------------------------------------------------------------
 
+    def _require_human_route(self, how, op: str) -> None:
+        """Refuse a human-only record on a ledger that was not opened by signApprove."""
+        if how in schema.HUMAN_ONLY_HOWS and not self.human_route:
+            tool = "queue_override" if how == "override" else "queue_sign"
+            extra = ", evidence" if how == "signature" else ""
+            raise UsageError(
+                f"{op} cannot write decided.how {how!r} here: since 2026-11-25 a {how} is "
+                f"written only after Tim approves its exact bytes on signApprove, because "
+                f"`who` is never verified and any session could otherwise sign as him",
+                f"call verdictLedger `{tool}` with the same fields (step, subjects, who, reason, "
+                f"basis, tier{extra}). It validates the record without writing it and queues "
+                f"it; `pending_signatures` lists the queue. Tim then approves those bytes from "
+                f"the mcp-mayhem session, and the record is written at that moment. Nothing an "
+                f"agent can call writes it directly.")
+
     def append(self, record: dict) -> dict:
-        """Validate, then append. Idempotent on identical identity (§4b)."""
+        """Validate, then append. Idempotent on identical identity (§4b).
+
+        ⛔ Refuses `signature`/`override` unless this ledger is signApprove's — see
+        `_require_human_route`. `validate` (the dry run) is NOT fenced: knowing a record
+        would pass is harmless, and `queue_sign` relies on it."""
+        decided = record.get("decided") if isinstance(record, dict) else None
+        how = decided.get("how") if isinstance(decided, dict) else None
+        self._require_human_route(how, "append")
+        return self._append(record)
+
+    def _append(self, record: dict) -> dict:
+        """The unfenced write. Called by `append` after the fence, by `seed_genesis` (whose
+        `signature` is the server's own floor marker, written once, never a person's), and by
+        `_decided` after `sign`/`override` have checked the fence themselves."""
         rec = self._prepare(record)
         result = self.validate(rec)
         if not result["ok"]:
@@ -194,12 +230,13 @@ class Ledger:
                  "config_sha": cfg.config_sha,
                  "env": {"note": note or "records begin here; nothing before it is claimed"}},
         )
-        return {**self.append(rec), "commit": commit}
+        return {**self._append(rec), "commit": commit}
 
     def sign(self, *, step: str, subjects: list, who: str, reason: str,
              basis: dict, tier: str = "H", run_id: Optional[str] = None,
-             evidence: Optional[list] = None) -> dict:
+             evidence: Optional[list] = None, env: Optional[dict] = None) -> dict:
         """ACCEPT — "you are right, we ship anyway". The FAIL stands as carried debt."""
+        self._require_human_route("signature", "sign")
         if not (who or "").strip():
             raise UsageError(
                 "sign requires who — an anonymous human pass is V5",
@@ -208,15 +245,17 @@ class Ledger:
                 "later checks it is not the party the finding was raised against.")
         return self._decided(step=step, subjects=subjects, basis=basis, tier=tier,
                              how="signature", who=who, reason=reason, run_id=run_id,
-                             evidence=evidence)
+                             evidence=evidence, env=env)
 
     def override(self, *, step: str, subjects: list, who: str, reason: str,
-                 basis: dict, tier: str = "H", run_id: Optional[str] = None) -> dict:
+                 basis: dict, tier: str = "H", run_id: Optional[str] = None,
+                 env: Optional[dict] = None) -> dict:
         """REGRADE — "you are wrong, the gate erred".
 
         ⚠ Feeds the OPPOSITE signal to `sign` and must never share its code path: an
         accept is corpus debt, an override is evidence the STEP is defective.
         """
+        self._require_human_route("override", "override")
         if not (who or "").strip():
             raise UsageError(
                 "override requires who",
@@ -225,7 +264,7 @@ class Ledger:
                 "replaces — a finding sudo-ed away by the party it was raised against is the one "
                 "move that could unmake every other rule.")
         return self._decided(step=step, subjects=subjects, basis=basis, tier=tier,
-                             how="override", who=who, reason=reason, run_id=run_id)
+                             how="override", who=who, reason=reason, run_id=run_id, env=env)
 
     def narrow(self, *, record_id: str, failing: list, reason: Optional[str] = None,
                run_id: Optional[str] = None) -> dict:
@@ -349,8 +388,36 @@ class Ledger:
         rec["failing"] = list(failing)
         return self.append(rec)
 
+    def preview_decided(self, *, how: str, step, subjects, basis, tier, who, reason,
+                        evidence=None) -> dict:
+        """The record `sign`/`override` WOULD write right now, and whether it would pass. Writes
+        nothing and is not fenced — `queue_sign` uses it so Tim is never asked to approve a
+        record the validator will refuse.
+
+        ⚠ The revision is computed against the stream AS IT IS NOW. By approval time another
+        record may have taken it, so signApprove rebuilds from the same fields rather than
+        storing this one; what Tim approves is the FIELDS, never a revision number."""
+        if how not in schema.HUMAN_ONLY_HOWS:
+            raise UsageError(f"preview_decided builds a human record; got how {how!r}",
+                             f"pass how as one of {schema.HUMAN_ONLY_HOWS} — the two record "
+                             f"kinds that only a human may write. Any other `how` is an agent "
+                             f"or mechanical record and goes through `append` directly.")
+        if not (who or "").strip():
+            raise UsageError(f"{how} requires who",
+                             "pass who=<the person deciding>. A human record names its human.")
+        rec = self._build_decided(step=step, subjects=subjects, basis=basis, tier=tier,
+                                  how=how, who=who, reason=reason, run_id=None,
+                                  evidence=evidence if how == "signature" else None)
+        return {"record": self._prepare(rec), **self.validate(rec)}
+
     def _decided(self, *, step, subjects, basis, tier, how, who, reason, run_id,
-                 evidence=None) -> dict:
+                 evidence=None, env=None) -> dict:
+        return self._append(self._build_decided(
+            step=step, subjects=subjects, basis=basis, tier=tier, how=how, who=who,
+            reason=reason, run_id=run_id, evidence=evidence, env=env))
+
+    def _build_decided(self, *, step, subjects, basis, tier, how, who, reason, run_id,
+                       evidence=None, env=None) -> dict:
         cfg = self._require_config()
         key = (step, (basis or {}).get("value"))
         tip = (self.store.tips().get(key) or {}).get("latest")
@@ -387,9 +454,9 @@ class Ledger:
             evidence=list(evidence or []),
             decided={"how": how, "passes": 1, "agreed": 1, "who": who},
             run={"id": run_id or os.environ.get("ZPLEDGER_RUN") or f"manual-{_now()}",
-                 "started": _now(), "config_sha": cfg.config_sha, "env": {}},
+                 "started": _now(), "config_sha": cfg.config_sha, "env": dict(env or {})},
         )
-        return self.append(rec)
+        return rec
 
     # -- queries ---------------------------------------------------------------
 

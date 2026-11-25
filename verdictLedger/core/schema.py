@@ -208,6 +208,16 @@ RESOLVED_FROM = ("explicit", "upstream", "FALLBACK")
 # rather than implied to be checked.
 DECIDED_HOW = ("mechanical", "agreement", "signature", "override", "delegated", "panel")
 
+# ⛔⛔ THE TWO VALUES ONLY A HUMAN MAY WRITE, AND SINCE 2026-11-25 ONLY THROUGH signApprove.
+# `who` is never verified, so until then any caller of `sign`, `override` or `append` could write
+# "Tim" — measured that day: 83 signature/override records in the live stream (1 genesis, 20
+# through the `sign`/`override` tools, 62 through plain `append`), none distinguishable from one an agent wrote. The ZeroParadox session was stopped from
+# doing exactly that only by the Claude Code classifier, twice, which made Tim's desktop console
+# the only route left. Tim's ruling that day: queue the exact record (any session), and approve
+# those bytes behind an ask rule on a server registered for one project only — publishRobot's
+# shape. `Ledger(human_route=True)` is how signApprove opens the door; nothing else sets it.
+HUMAN_ONLY_HOWS = ("signature", "override")
+
 # The primary key. Everything else in the record is payload determined by it.
 KEY_FIELDS = ("step", "basis.value", "revision")
 

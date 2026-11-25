@@ -32,6 +32,14 @@ import pytest
 from conftest import good
 from core.errors import UsageError, ValidationFailure
 
+
+# ⚠ Every test here writes a HUMAN record (`signature`), which since 2026-11-25 only a ledger
+# opened the way signApprove opens it may write. This file tests what such a record MEANS, not
+# the route to it — the route is pinned in `test_human_records_need_approval.py`.
+@pytest.fixture
+def ledger(human_ledger):
+    return human_ledger
+
 STEP = "check_invariants"
 BLOB = "c" * 40
 MODULE = "tools/verify/check_invariants.py"

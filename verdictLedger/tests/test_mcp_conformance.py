@@ -37,7 +37,10 @@ ROOT_CONFIG = Path(__file__).resolve().parents[1] / "config"
 # ⚠ Everything that WRITES to the stream. Kept as a literal rather than derived from the
 # annotations under test — a control that reads its expectation from the thing it is
 # checking asserts only that the code equals itself.
-WRITERS = {"append", "sign", "override", "narrow", "genesis"}
+WRITERS = {"append", "sign", "override", "narrow", "genesis",
+           # ⚠ These three write the SIGN QUEUE (core/signqueue.py), not the stream — but they
+           # change server state, so readOnlyHint must be False all the same. Added 2026-11-25.
+           "queue_sign", "queue_override", "withdraw_signature"}
 
 # ⭐⭐ THE DEBT IS PAID. 2026-09-07: every parameter on this server declares a real shape.
 # `append`/`validate` take a `Record` model and `sign`/`override` take a `Basis` — so `step`,

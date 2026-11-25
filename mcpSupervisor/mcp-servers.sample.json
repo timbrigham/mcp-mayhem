@@ -162,6 +162,39 @@
       }
     },
     {
+      "_comment": "signApprove: the ONE tool that writes a human `signature`/`override` to the verdict ledger, after the queued fields are approved (added 2026-11-25, Tim). Env MUST match verdictLedger's ZPLEDGER_* so both read one stream, one config and one sign queue. Register it in Claude with --scope local from the approving project only, plus an `ask` rule on its approve tool; drafting sessions must not have it registered at all.",
+      "name": "signApprove",
+      "host": "127.0.0.1",
+      "port": 8015,
+      "healthPath": "/mcp",
+      "kind": "process",
+      "start": {
+        "exe": "python",
+        "args": [
+          "-m",
+          "signapprove_server.server"
+        ],
+        "workingDir": "${McpRoot}\\..\\verdictLedger",
+        "env": {
+          "PYTHONPATH": "${McpRoot}\\..\\verdictLedger",
+          "ZPLEDGER_DATA": "${McpRoot}\\..\\verdictLedger\\data\\records.jsonl",
+          "ZPLEDGER_POLICY": "${McpRoot}\\..\\verdictLedger\\config\\policy.v1.json",
+          "ZPLEDGER_REQUIRED": "${McpRoot}\\..\\verdictLedger\\config\\required.v2.json",
+          "ZPLEDGER_GITOPS": "${McpRoot}\\..\\gitRobot\\data\\git_ops.jsonl",
+          "ZPLEDGER_REPO": "C:\\Workspace\\ZeroParadox",
+          "ZPLEDGER_ACTOR": "mcp",
+          "SIGNAPPROVE_HOST": "127.0.0.1",
+          "SIGNAPPROVE_PORT": "8015"
+        }
+      },
+      "requiredEnv": [],
+      "identity": {
+        "_comment": "cmdlineMatch MUST be unique across servers; 'ledger_server.server' is NOT a substring of this one, or a verdictLedger repair would kill it.",
+        "processName": "python*.exe",
+        "cmdlineMatch": "signapprove_server.server"
+      }
+    },
+    {
       "_comment": "reservoirSearch: read-only search over a local copy of the Lean Reservoir package index. RESERVOIR_INDEX names the directory (reservoir-index format); it is reloaded when it changes.",
       "name": "reservoirSearch",
       "host": "127.0.0.1",

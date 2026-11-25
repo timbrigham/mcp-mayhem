@@ -176,7 +176,8 @@ def test_v13_depth_cap_and_it_is_config(ledger, tmp_path, config_dir):
 
 # -- V12: "sudo it away by declaring it a false positive" ---------------------
 
-def test_v12_cannot_override_your_own_prior_decision(ledger):
+def test_v12_cannot_override_your_own_prior_decision(human_ledger):
+    ledger = human_ledger  # writes a human record; see conftest.human_ledger
     base = {"kind": "tree", "value": "a" * 40, "resolved_from": "explicit"}
     subj = [{"git_blob_id": "b" * 40, "path": "docs/x.md"}]
     ledger.sign(step="check_invariants", subjects=subj, who="tim",
@@ -187,7 +188,8 @@ def test_v12_cannot_override_your_own_prior_decision(ledger):
     assert any(e.startswith("V12") for e in exc.value.violations)
 
 
-def test_v12_a_different_person_may_override(ledger):
+def test_v12_a_different_person_may_override(human_ledger):
+    ledger = human_ledger  # writes a human record; see conftest.human_ledger
     base = {"kind": "tree", "value": "a" * 40, "resolved_from": "explicit"}
     subj = [{"git_blob_id": "b" * 40, "path": "docs/x.md"}]
     ledger.sign(step="check_invariants", subjects=subj, who="tim",
@@ -406,7 +408,7 @@ def test_a_review_family_step_may_legitimately_record_mechanically(ledger):
     assert out["id"].startswith("claim_review@")
 
 
-def test_min_passes_gates_only_agreement_so_a_signature_can_satisfy(ledger):
+def test_min_passes_gates_only_agreement_so_a_signature_can_satisfy(human_ledger):
     """⭐ THE ANSWER TO REQ-22(b), pinned because it decides how four gate briefs get
     written and could not be determined by trying it — the experiment IS a forged
     review on a registered step.
@@ -415,6 +417,7 @@ def test_min_passes_gates_only_agreement_so_a_signature_can_satisfy(ledger):
     fires on `how: "agreement"`. A `signature` record never reaches it, so a
     single-pass review CAN satisfy a gate — with a signatory, and only that way.
     """
+    ledger = human_ledger  # writes a human record; see conftest.human_ledger
     from core import inventory as inventory_mod
     rec = {"schema": "zp.record.v1", "step": "editorial", "tier": "H",
            "verdict": "PASS", "revision": 0, "inputs": [], "run": {"id": "r"},
@@ -430,10 +433,11 @@ def test_min_passes_gates_only_agreement_so_a_signature_can_satisfy(ledger):
     assert inv["complete"] is True
 
 
-def test_a_signature_still_cannot_be_anonymous(ledger):
+def test_a_signature_still_cannot_be_anonymous(human_ledger):
     """⚠ THE HALF THAT KEEPS THE ABOVE FROM BEING A HOLE. If a single-pass review may
     satisfy a gate through `signature`, then `who` is the entire accountability — and
     V5 is what stops it becoming a `*_cleared.txt` with extra steps."""
+    ledger = human_ledger  # writes a human record; see conftest.human_ledger
     with pytest.raises(ValidationFailure, match="V5"):
         ledger.append(good(step="check_invariants", verdict="PASS",
                            decided={"how": "signature", "passes": 1, "agreed": 1,

@@ -51,6 +51,7 @@ from ledger_server.results import (  # noqa: E402
     AppendResult, CanPushResult, OwedResult, CoverageGapResult, CoverageResult, CrossrefResult,
     FindResult, GenesisResult, GetResult, HealPlanResult, InventoryResult,
     PolicyResult, ProgressResult, RenderResult, RequirementsResult, SignalsResult,
+    SignPendingResult, SignQueueResult, SignWithdrawResult,
     StatusResult, ValidateResult, VerifyIntegrityResult, VocabularyResult)
 
 from core import canpush as canpush_mod
@@ -67,6 +68,7 @@ from core import signals as signals_mod
 # call, `unhandled` says the server broke. The handler was written and never executed.
 from core.errors import LedgerError, UsageError, ValidationFailure
 from core.ledger import Ledger
+from core.signqueue import SignQueue
 
 ACTOR = os.environ.get("ZPLEDGER_ACTOR", "mcp")
 REPO = os.environ.get("ZPLEDGER_REPO", r"C:\Workspace\ZeroParadox")
@@ -84,6 +86,10 @@ while the cheap tools refuse without an admission set - which is why agents take
 accident.
 
 THE FIVE THAT MATTER: status - inventory - can_push - append - validate.
+
+HUMAN RECORDS (decided.how 'signature' or 'override') ARE NOT WRITTEN HERE: sign, override
+and append all refuse them. Queue the fields with queue_sign or queue_override; Tim approves
+the exact bytes from the mcp-mayhem session, and only then is the record written.
 
 THE MISTAKE THAT WILL BITE YOU: the ADMISSION SET is gitRobot's, not this ledger's. Call
 gitRobot requirements(action='push'|'commit'|'tag') and pass the result as admission=[...].
@@ -412,6 +418,9 @@ async def sign(step: str, subjects: list[dict], who: str, reason: str,
                evidence: Optional[list[dict]] = None) -> AppendResult:
     """ACCEPT — "you are right, we ship anyway". The FAIL stands as carried debt.
 
+    ⛔⛔ REFUSES ON THIS SERVER SINCE 2026-11-25 — use `queue_sign`, which takes the same
+    fields; Tim approves the exact bytes on signApprove and the record is written then.
+
     `who` is REQUIRED and is NEVER verified. A signature is an ATTRIBUTION, not an
     authentication: it makes a decision attributable after the fact, which is the
     whole and only claim being made.
@@ -449,6 +458,9 @@ async def override(step: str, subjects: list[dict], who: str, reason: str,
                    basis: BasisIn, tier: str = "H") -> AppendResult:
     """REGRADE — "you are wrong, the gate erred".
 
+    ⛔⛔ REFUSES ON THIS SERVER SINCE 2026-11-25 — use `queue_override`, which takes the same
+    fields; Tim approves the exact bytes on signApprove and the record is written then.
+
     Feeds the OPPOSITE signal to `sign` and shares no code path with it: an accept
     is corpus debt, an override is evidence the STEP is defective.
 
@@ -457,6 +469,61 @@ async def override(step: str, subjects: list[dict], who: str, reason: str,
     was raised against, which is the one move that could unmake every other rule."""
     return await _guard(_ledger().override, step=step, subjects=subjects, who=who,
                         reason=reason, basis=_as_basis(basis), tier=tier)
+
+
+# -- ⛔⛔ HUMAN RECORDS ARE QUEUED HERE AND WRITTEN ONLY ON signApprove ---------------------------
+# Since 2026-11-25 `sign`, `override` and a human-`how` `append` all REFUSE on this server — the
+# :8011 process never opens a `Ledger(human_route=True)`. These three tools are the route: queue
+# the exact fields, and Tim approves those bytes on signApprove (:8015), which is registered for
+# the mcp-mayhem project only and gated by an `ask` rule. publishRobot's shape, on Tim's ruling.
+# `sign` and `override` stay listed so a caller reaching for them gets a refusal naming this
+# route rather than "no such tool", which names nothing.
+
+@mcp.tool(title='Queue a signature for approval',
+          annotations=ToolAnnotations(title='Queue a signature for approval', readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
+async def queue_sign(step: str, subjects: list[dict], who: str, reason: str,
+                     basis: BasisIn, tier: str = "H",
+                     evidence: Optional[list[dict]] = None) -> SignQueueResult:
+    """Queue a human ACCEPT ("we ship anyway") for Tim's approval. WRITES NO RECORD.
+
+    Takes exactly what `sign` takes. Validates the record it would write (a dry run) and
+    refuses here if the validator would, so Tim is never asked to approve a record that cannot
+    land. Returns the queue `id` and every field; the same fields queued twice return the
+    existing entry. Tim approves from the mcp-mayhem session and the record is written then —
+    nothing an agent calls writes it. `pending_signatures` lists the queue."""
+    return await _guard(SignQueue(_ledger()).queue, kind="signature", step=step,
+                        subjects=subjects, who=who, reason=reason, basis=_as_basis(basis),
+                        tier=tier, evidence=evidence)
+
+
+@mcp.tool(title='Queue an override for approval',
+          annotations=ToolAnnotations(title='Queue an override for approval', readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
+async def queue_override(step: str, subjects: list[dict], who: str, reason: str,
+                         basis: BasisIn, tier: str = "H") -> SignQueueResult:
+    """Queue a human REGRADE ("the gate erred") for Tim's approval. WRITES NO RECORD.
+
+    Takes exactly what `override` takes, and is a separate tool from `queue_sign` because an
+    override feeds the opposite signal. V12 still applies when it is written: `who` must differ
+    from whoever signed the revision it replaces."""
+    return await _guard(SignQueue(_ledger()).queue, kind="override", step=step,
+                        subjects=subjects, who=who, reason=reason, basis=_as_basis(basis),
+                        tier=tier)
+
+
+@mcp.tool(title='Signatures awaiting approval',
+          annotations=ToolAnnotations(title='Signatures awaiting approval', readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False))
+async def pending_signatures() -> SignPendingResult:
+    """Every queued signature/override with its full fields — what approve_signature must
+    restate exactly."""
+    return await _guard(SignQueue(_ledger()).pending)
+
+
+@mcp.tool(title='Withdraw a queued signature',
+          annotations=ToolAnnotations(title='Withdraw a queued signature', readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False))
+async def withdraw_signature(id: str, reason: str) -> SignWithdrawResult:
+    """Drop a queued signature/override so it can never be approved. Only a `queued` entry can
+    be withdrawn; to change the fields, withdraw and queue again."""
+    return await _guard(SignQueue(_ledger()).withdraw, id, reason)
 
 
 @mcp.tool(title='Narrow an indictment',

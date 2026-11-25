@@ -88,8 +88,9 @@ def test_blobs_at_agrees_with_blob_id(tmp_path):
 
 # -- ⭐ a subject that can never match is refused at the door ------------------
 
-def test_a_sha256_subject_is_refused_not_appended(ledger):
+def test_a_sha256_subject_is_refused_not_appended(human_ledger):
     """⭐⭐ THE HEADLINE REGRESSION. Before this, the record appended and rotted."""
+    ledger = human_ledger  # writes a human record; see conftest.human_ledger
     with pytest.raises(ValidationFailure) as exc:
         ledger.append({"schema": "zp.record.v1", "step": "check_invariants", "verdict": "PASS",
                        "tier": "M", "basis": {"kind": "tree", "value": "a" * 40,
@@ -105,7 +106,8 @@ def test_a_sha256_subject_is_refused_not_appended(ledger):
     assert "blob_id" in msg
 
 
-def test_a_real_blob_id_validates(ledger):
+def test_a_real_blob_id_validates(human_ledger):
+    ledger = human_ledger  # writes a human record; see conftest.human_ledger
     out = ledger.append({"schema": "zp.record.v1", "step": "check_invariants", "verdict": "PASS",
                          "tier": "M", "basis": {"kind": "tree", "value": "a" * 40,
                                                 "resolved_from": "explicit"},
@@ -121,7 +123,8 @@ def test_a_real_blob_id_validates(ledger):
     (" " + "a" * 39, "whitespace"),
     (12345, "not a string"),
 ])
-def test_malformed_blob_ids_are_refused(ledger, bad, why):
+def test_malformed_blob_ids_are_refused(human_ledger, bad, why):
+    ledger = human_ledger  # writes a human record; see conftest.human_ledger
     with pytest.raises(ValidationFailure):
         ledger.append({"schema": "zp.record.v1", "step": "check_invariants", "verdict": "PASS",
                        "tier": "M", "basis": {"kind": "tree", "value": "a" * 40,
@@ -131,7 +134,7 @@ def test_malformed_blob_ids_are_refused(ledger, bad, why):
                        "subjects": [{"path": "x.lean", "git_blob_id": bad}], "run": {"id": "r"}})
 
 
-def test_an_unresolvable_repo_fails_CLOSED_not_open(ledger, monkeypatch):
+def test_an_unresolvable_repo_fails_CLOSED_not_open(human_ledger, monkeypatch):
     """⭐ REVERSES AN EARLIER CHOICE OF MINE, and the reversal is the point.
 
     The first build SKIPPED this check when no repo could be resolved, reasoning that
@@ -140,6 +143,7 @@ def test_an_unresolvable_repo_fails_CLOSED_not_open(ledger, monkeypatch):
     unknown is exactly the environment where a wrong value goes unnoticed. 40 is
     git's default object format, and a sha256 repo overrides it when it can be read.
     """
+    ledger = human_ledger  # writes a human record; see conftest.human_ledger
     monkeypatch.setattr(validate_mod, "_OBJECT_FORMAT", 0)
     with pytest.raises(ValidationFailure):
         ledger.append({"schema": "zp.record.v1", "step": "check_invariants",

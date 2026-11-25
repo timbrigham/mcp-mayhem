@@ -38,6 +38,26 @@ def ledger(tmp_path, config_dir) -> Ledger:
                   required_path=config_dir / "required.v2.json")
 
 
+@pytest.fixture
+def human_ledger(ledger) -> Ledger:
+    """The SAME stream and config as `ledger`, opened the way signApprove opens it.
+
+    ⚠ A SEPARATE FIXTURE, NEVER A FLAG ON `ledger`. Making the default fixture privileged would
+    run every agent-path test on a ledger that accepts human records, so a fence regression would
+    pass the whole suite. Tests that exercise what a human record MEANS (V5, V12, subjects
+    bases) write through this; the fence itself is pinned in `test_human_records_need_approval`.
+    """
+    return human_twin(ledger)
+
+
+def human_twin(led: Ledger) -> Ledger:
+    """`led` with the human route open: same store object, same config, nothing re-read."""
+    twin = Ledger.__new__(Ledger)
+    twin.__dict__.update(led.__dict__)
+    twin.human_route = True
+    return twin
+
+
 def set_policy(config_dir, **changes):
     """Edit the policy in place. Returns NOTHING — call it for the side effect, then CONSTRUCT
     A NEW `Ledger` over the same `config_dir`.

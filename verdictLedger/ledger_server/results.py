@@ -359,3 +359,41 @@ class VerifyIntegrityResult(Result, total=False):
     stamped: str        # UTC, with offset
     records: int        # row count at stamp time
     note: str
+
+
+# -- the human-record queue (core/signqueue.py) ------------------------------------------------
+# Shapes read off the `return` statements in `SignQueue`, as the five stream writers above were.
+
+class SignQueueResult(Result, total=False):
+    """`queue_sign` / `queue_override`. ⚠ `decision: allowed` means QUEUED, never written."""
+
+    op: str
+    decision: str            # "allowed" (queued) | "skipped" (these exact fields already queued)
+    id: str                  # the queue id Tim approves, e.g. "s-1a2b3c4d5e6f7a8b"
+    sha256: str              # of the canonical fields — what the approval binds
+    state: str               # "queued"
+    payload: dict[str, Any]  # every field, exactly as approve_signature must restate it
+    would_write: dict[str, Any]  # {id, revision} the record would take IF written now
+    next: str
+
+
+class SignApproveResult(Result, total=False):
+    """`approve_signature` (signApprove :8015 only)."""
+
+    op: str
+    decision: str            # "allowed" | "recovered" (an earlier approve had already written it)
+    id: str
+    sha256: str
+    record_id: str
+    appended: bool
+
+
+class SignWithdrawResult(Result, total=False):
+    op: str
+    decision: str
+    id: str
+
+
+class SignPendingResult(Result, total=False):
+    entries: list[dict[str, Any]]
+    count: int

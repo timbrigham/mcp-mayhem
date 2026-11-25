@@ -166,6 +166,34 @@ writer *process* is not sole writer *thread*, and Windows offers no `O_APPEND`
 atomicity to fall back on. One torn line makes the stream unparseable, which fails
 every subsequent query — total, not partial, for a mandatory dependency.)
 
+Since 2026-11-25 the stream has **two writer processes** (this server and
+signApprove, below), so `Store.append` also holds an OS lock on `records.jsonl.lock`
+(`mcpcommon.appendlog.cross_process_lock`) across precheck, write and stamp. Both waits
+share the one 30s bound.
+
+## Human records are queued here and written only on approval
+
+`who` is never verified, so a `signature` or `override` written straight to this server
+is indistinguishable from one an agent wrote as Tim. Since 2026-11-25 (Tim's ruling,
+publishRobot's shape) `sign`, `override` and any `append` with one of those `how`
+values **refuse** on :8011. The route:
+
+    queue_sign / queue_override   :8011, any session. Dry-runs the record (refuses here
+                                  if the validator would) and queues the fields + sha256.
+                                  WRITES NO RECORD.
+    pending_signatures            :8011. Every queued entry, every field.
+    withdraw_signature            :8011. The entry can never be approved.
+    approve_signature             signApprove :8015 ONLY. Restates every field; refuses
+                                  any difference; writes the record once, with
+                                  run.id `signapprove-<queue id>` and run.env naming the
+                                  queue id and payload hash.
+
+signApprove is the only process that opens `Ledger(human_route=True)` (a test scans for
+any other call). Like publishApprove, what makes approval hold is outside this repo:
+register it `--scope local` from the approving project only, with an `ask` rule on
+`mcp__signApprove__approve_signature`. Genesis is unaffected; it is the server's own
+floor marker, not a person's signature.
+
 ## Absent by design
 
 No `delete`, `edit`, `update`, `force`, `skip_validation`, `set_verdict`, bulk
@@ -177,6 +205,7 @@ import, or raw `passthrough` — asserted by a test over the tool registry.
 verdictLedger/
   core/      schema · config · validate · store · ledger · inventory · crossref · signals · render · cli
   ledger_server/  server.py          # thin FastMCP transport, module path is load-bearing
+  signapprove_server/  server.py     # :8015, approve_signature only; registered for one project
   config/    policy.v1.json  required.v2.json   # shipped copies; ZPLEDGER_CONFIG points at ZP's
   client/    record.py                          # installed as tools/verify/record.py
   data/      records.jsonl                      # append-only, gitignored

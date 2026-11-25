@@ -37,6 +37,8 @@ from typing import Any, Iterator, Optional
 from core import schema
 from core.errors import Unavailable, UsageError  # also puts the repo root (mcpcommon) on sys.path
 from mcpcommon.appendlog import append_line as _append_line
+from mcpcommon.appendlog import LockTimeout as _LockTimeout
+from mcpcommon.appendlog import cross_process_lock as _cross_process_lock
 
 GENESIS_STEP = "genesis"
 
@@ -486,13 +488,33 @@ class Store:
                 f"writer or a stalled fsync, never contention. Not retried: a broken "
                 f"ledger is a true block.")
         try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            # ⛔⛔ AND THE OS LOCK, BECAUSE SINCE 2026-11-25 THIS STREAM HAS TWO WRITER PROCESSES.
+            # signApprove (:8015) appends human signatures through this same method, so the
+            # threading lock above serialises only half the writers. Held across precheck, write
+            # AND stamp, for the reason the comment below gives about the threading lock: a stamp
+            # computed outside the lock is a stamp another writer can land between. Bounded by
+            # what is LEFT of the hard wait, so the two waits together keep the one threshold the
+            # supervisor is coupled to.
+            try:
+                xlock = _cross_process_lock(self.path, max(0.0, self.hard - waited))
+                xlock.__enter__()
+            except _LockTimeout as exc:
+                raise Unavailable(
+                    f"cross-process writer lock not acquired within {self.hard:.0f}s ({exc}) — "
+                    f"another process (signApprove, or `core.cli append`) is wedged mid-append. "
+                    f"Not retried: a broken ledger is a true block.") from exc
+            waited = time.monotonic() - started
+        except BaseException:
+            self._lock.release()
+            raise
+        try:
             if waited >= self.soft:
                 # Observed, recorded ON the record, and deliberately excluded from
                 # the identity hash — an observation about a write must not change
                 # what the write IS.
                 self.bump("edge_conditions")
                 record.setdefault("cost", {})["lock_wait_seconds"] = round(waited, 3)
-            self.path.parent.mkdir(parents=True, exist_ok=True)
             # ⛔⛔ CHECK, WRITE AND STAMP ALL HAPPEN UNDER THE WRITER LOCK. Measured 2026-10-04:
             # the stamp used to run AFTER the lock was released and re-hashed the whole ~250 MB
             # stream, so five agents appending within 6 s let an OLDER stamp land after NEWER rows
@@ -509,7 +531,10 @@ class Store:
         except OSError as exc:
             raise Unavailable(f"could not append to {self.path}: {exc}") from exc
         finally:
-            self._lock.release()
+            try:
+                xlock.__exit__(None, None, None)
+            finally:
+                self._lock.release()
         return record
 
     # -- integrity -------------------------------------------------------------

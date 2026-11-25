@@ -18,6 +18,14 @@ from conftest import good
 from core import schema
 from core.errors import ValidationFailure
 
+
+# ⚠ Every test here writes a HUMAN record (`signature`), which since 2026-11-25 only a ledger
+# opened the way signApprove opens it may write. This file tests what such a record MEANS, not
+# the route to it — the route is pinned in `test_human_records_need_approval.py`.
+@pytest.fixture
+def ledger(human_ledger):
+    return human_ledger
+
 S1 = [{"path": "ZeroParadox/A.lean", "git_blob_id": "1" * 40},
       {"path": "ZeroParadox/Sub/B.lean", "git_blob_id": "2" * 40},
       {"path": "README.md", "git_blob_id": "3" * 40}]
