@@ -411,7 +411,9 @@ def test_the_other_review_gates_still_admit_a_push():
     `rely` alone."""
     from core import ledger as ledger_client
     push = ledger_client.admission_for("push")
-    for step in ("editorial", "adversary", "claim_review", "pdf_coupling"):
+    # `pdf_coupling` was in this list until ruling 137a retired it (2026-11-30); `no_pdf` took its
+    # place as the push-time PDF guard.
+    for step in ("editorial", "adversary", "claim_review", "no_pdf"):
         assert step in push, f"{step} fell out of the push bar"
 
 

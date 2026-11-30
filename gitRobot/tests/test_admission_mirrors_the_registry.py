@@ -161,7 +161,10 @@ KNOWN_MISMATCHES = {
     #              ⭐ SATISFIED WHEN: the hook consults the ledger for a signed accept and this
     #              step becomes the gating surface — then it joins `admission.v1.json` and this
     #              line goes.
-    ("pdf_coupling_in_push", ("push",), ()),
+    # ⭐ RESOLVED 2026-11-30 BY RETIREMENT, NOT BY THE CONDITION ABOVE. Ruling 137a (PDF removal)
+    # set the registry to `actions: []` (ZeroParadox 926690bb), so both surfaces now say
+    # "gates nothing" and the row came out in the same round. The "SATISFIED WHEN" above was
+    # never met; the step lost its subject instead — no PDFs remain to couple.
     # ⭐⭐ `check_hashes` WAS HERE AND IS GONE, 2026-09-21, AND THE LIFECYCLE IS THE LESSON.
     # It was added the moment admission narrowed the step to the tip (Tim's ruling: a STALE row
     # does not mean the hashes DISAGREE, it means no verdict exists at those bytes, so requiring
@@ -244,38 +247,35 @@ def test_the_two_surfaces_disagree_exactly_where_recorded():
         f"{sorted(KNOWN_MISMATCHES - found)}")
 
 
-def test_check_hashes_gates_the_push_and_not_every_commit():
-    """⛔⛔ `check_hashes` IS A TIP PROPERTY. Tim's ruling 2026-09-21, after the premise was
-    falsified and held.
+def test_pdf_provenance_steps_are_retired_and_no_pdf_gates_the_tip():
+    """⭐⭐ RULING 137a, 2026-11-30: `check_hashes` and `pdf_coupling` leave EVERY action and
+    `no_pdf` is admitted at push and tag.
 
-    It asks whether build-script bytes match the token recorded in `register.md`. `R-REGISTER`'s
-    workflow — edit, bump the version, rebuild the PDF, recompute the token — completes per ARC,
-    and the stub-first protocol deliberately commits incomplete work as rollback points.
+    This REPLACES `test_check_hashes_gates_the_push_and_not_every_commit` (2026-09-21), whose
+    docstring warned that dropping `check_hashes` from `push` "would turn a scoping fix into a
+    hole". That warning was about a tree that still carried PDFs. With the root PDFs, their build
+    scripts and register.md removed at v7.0, both steps have an empty input set for ever, and the
+    one live risk — a PDF re-entering unreviewed — is what `no_pdf` blocks. So the tip is still
+    guarded; the guard changed name.
 
-    ⚠⚠ AND THE REASON IS SHARPER THAN "IT COMPLETES PER ARC": a STALE row does not mean the
-    hashes DISAGREE, it means no verdict exists at those bytes. Requiring the step per-commit
-    required a PASSING verdict for a property the protocol deliberately makes FALSE mid-arc — a
-    green record for a state the workflow intends to be red.
-
-    ⭐ MEASURED on `origin/illustrated..illustrated`, 42 commits: blocking 18/42 → 2/42, every
-    removed blocker `stale:check_hashes`.
-
-    ⛔ THE TIP MUST KEEP IT. The push publishes HEAD, so the state that reaches the world is
-    still checked; only intermediates stop being asked a question their own protocol answers
-    "not yet". A future edit that drops it from `push` too would turn a scoping fix into a hole.
+    ⚠ THE CONTROL THAT MATTERS IS THE LAST ASSERTION: dropping the two steps without admitting
+    `no_pdf` at BOTH push and tag would be the hole the old docstring predicted.
     """
     import json
     import pathlib
     cfg = json.loads((pathlib.Path(__file__).resolve().parents[1] / "config"
                       / "admission.v1.json").read_text(encoding="utf-8"))
     adm = cfg["admission"]
-    assert "check_hashes" not in adm["commit"], (
-        "check_hashes gating every commit demands a green verdict for a property stub-first "
-        "deliberately makes false mid-arc")
-    assert "check_hashes" in adm["push"], (
-        "the TIP must still be checked — the push is what publishes the bytes")
+    for action in ("commit", "push", "tag"):
+        for step in ("check_hashes", "pdf_coupling"):
+            assert step not in adm[action], f"{step} still admitted at {action} after ruling 137a"
+    assert "no_pdf" not in adm["commit"], "137a admits no_pdf at push and tag only"
+    for action in ("push", "tag"):
+        assert "no_pdf" in adm[action], f"the tip lost its PDF guard at {action}"
+    assert "_pdf_removal_2026_11_30" in cfg, (
+        "the retirement must carry its reasoning in the file, not only in a commit message")
     assert any(k.startswith("_check_hashes_is_a_tip_property") for k in cfg), (
-        "the scoping decision must carry its reasoning in the file, not only in a commit message")
+        "the superseded note stays as the record of why check_hashes never gated commit")
 
 
 def test_a_push_only_step_must_declare_a_scope():
