@@ -82,6 +82,15 @@ def _cache_for(path: Path) -> "_StreamCache":
         return c
 
 
+def _stat_sig(path: Path):
+    """(size, mtime_ns) of the file now, or None if it is absent."""
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return None
+    return (st.st_size, st.st_mtime_ns)
+
+
 class _State:
     """One immutable-by-convention snapshot of everything a full pass derives."""
     __slots__ = ("records", "ids", "by_id", "tips", "config_shas", "steps_timing",
@@ -113,6 +122,10 @@ class _StreamCache:
         self._offset = 0                         # bytes consumed
         self._lines = 0                          # physical lines consumed, for error messages
         self._prefix_sha: Optional[str] = None   # sha256 of bytes [0, _offset)
+        self._prefix_hasher = None               # the hasher behind _prefix_sha, kept to EXTEND
+        # (size, mtime_ns) this process observed right after ITS OWN append, when every change
+        # since the last verified read was also its own append. See `note_own_append`.
+        self._trusted_sig = None
         self.state = _State()
         # The stream as THIS process last stamped it: (size, mtime_ns, sha256 hasher, records).
         # Lets an append stamp by extending a hash instead of re-reading ~250 MB, and tells the
@@ -133,23 +146,85 @@ class _StreamCache:
         with self._refresh_lock:
             if sig == self._sig:
                 return self.state
+            # ⛔⛔ THE OWN-APPEND FAST PATH. Measured 2026-12-01 on the live stream: 983 MB, 32,188
+            # records. The full path below read the WHOLE file and hashed the indexed prefix after
+            # EVERY append, so each call after a write cost ~5 s (a successful append 4.2-6.0 s, a
+            # refused one 17-33 ms, in the same minute) and the process peaked at 5.6 GB working
+            # set: `read_bytes()` plus two `data[:n]` slices, each a full copy. Concurrent appends
+            # queued behind it at 15-33 s, against a 30 s hard lock wait. The design note above
+            # priced this at ~250 MB; the stream grew 4x under it.
+            #
+            # When the file is EXACTLY as this process left it after its own append(s), the
+            # prefix is the one it already verified, so only the new tail is read. ⚠ Same trust
+            # `stamp_known` already places in (size, mtime_ns) after our own write. ANY other
+            # change, including signApprove's appends from its own process, misses this path
+            # and gets the full prefix check, so an out-of-band edit is still never served stale.
+            if (self._trusted_sig is not None and sig == self._trusted_sig
+                    and self._prefix_hasher is not None and sig[0] >= self._offset):
+                return self._extend_own(sig)
             data = self.path.read_bytes()
-            prefix_ok = (self._prefix_sha is not None and len(data) >= self._offset
-                         and hashlib.sha256(data[:self._offset]).hexdigest() == self._prefix_sha)
-            if not prefix_ok:
+            # memoryview: hash the prefix WITHOUT copying it (each `data[:n]` was a full copy)
+            mv = memoryview(data)
+            start = self._offset
+            h = None
+            if self._prefix_sha is not None and len(data) >= start:
+                h = hashlib.sha256(mv[:start])
+            if h is None or h.hexdigest() != self._prefix_sha:
                 self._reset()
-            new_recs, consumed, new_lines = self._parse(data, self._offset, self._lines)
+                start, h = 0, hashlib.sha256()
+            new_recs, consumed, new_lines = self._parse(data, start, self._lines)
             self.state = self._fold(self.state, new_recs)
+            h.update(mv[start:consumed])             # extend: the prefix is not hashed twice
             self._offset = consumed
             self._lines = new_lines
-            self._prefix_sha = hashlib.sha256(data[:consumed]).hexdigest()
+            self._prefix_hasher = h
+            self._prefix_sha = h.hexdigest()
+            # ⚠ BELT AND BRACES, AND KNOWN TO BE UNTESTABLE (2026-12-01): deleting this line
+            # survives every test, because it cannot change an outcome. A full read either finds
+            # the prefix changed, so `_reset` already cleared the trust, or finds it intact, in
+            # which case the file has grown past every earlier trusted size and the
+            # `sig[0] >= self._offset` guard refuses the fast path. Kept so the trust never
+            # outlives the read that superseded it if either of those changes.
+            self._trusted_sig = None
             # ⚠ the signature of the bytes READ, not a fresh stat: a write landing between the
             # stat and the read must be seen as a change on the next call, never skipped
             self._sig = (len(data), st.st_mtime_ns) if consumed == len(data) else None
             return self.state
 
+    def _extend_own(self, sig) -> _State:
+        """Under `_refresh_lock`: fold only bytes [_offset, sig.size), which this process wrote."""
+        want = sig[0] - self._offset
+        with open(self.path, "rb") as fh:
+            fh.seek(self._offset)
+            tail = fh.read(want)
+        new_recs, consumed, new_lines = self._parse(tail, 0, self._lines)   # raises before any change
+        self.state = self._fold(self.state, new_recs)
+        self._prefix_hasher.update(tail[:consumed])
+        self._offset += consumed
+        self._lines = new_lines
+        self._prefix_sha = self._prefix_hasher.hexdigest()
+        # a short read means the file shrank under us: not ours, so the next call verifies in full
+        self._sig = sig if len(tail) == want else None
+        return self.state
+
+    def note_own_append(self, pre_sig, post_sig) -> None:
+        """Called by `Store.append` UNDER the writer locks, after its write.
+
+        Trust the post-write signature ONLY when the pre-write file was one this cache had already
+        verified (`_sig`) or had itself extended (`_trusted_sig`). ⛔ An out-of-band edit landing
+        between the last read and this append fails that check, so the chain breaks and the next
+        read re-verifies the prefix. Trusting `post_sig` unconditionally would let our append
+        launder the edit before it."""
+        with self._refresh_lock:
+            if pre_sig is not None and post_sig is not None and (
+                    pre_sig == self._sig or pre_sig == self._trusted_sig):
+                self._trusted_sig = post_sig
+            else:
+                self._trusted_sig = None
+
     def _reset(self) -> None:
         self._sig, self._offset, self._lines, self._prefix_sha = None, 0, 0, None
+        self._prefix_hasher, self._trusted_sig = None, None
         self.state = _State()
 
     def _parse(self, data: bytes, start: int, lineno0: int):
@@ -523,11 +598,16 @@ class Store:
             # server-keyed). And every append re-stamped UNCONDITIONALLY, so a REAL out-of-band
             # edit would have been erased by the next append — a detector that forgets.
             pre = self._integrity_precheck()
+            pre_sig = _stat_sig(self.path)
             line = schema.serialise(record) + "\n"
             # Through the fleet's one append gate (mcpcommon/appendlog.py), under the writer lock
             # above as well. Same bytes as before: LF, utf-8, flushed and fsynced.
             _append_line(self.path, line, fsync=True)
             self._stamp_after_write(pre, line.encode("utf-8"))
+            try:                                    # an optimisation: never fail the append
+                self._cache.note_own_append(pre_sig, _stat_sig(self.path))
+            except Exception:                       # noqa: BLE001
+                pass
         except OSError as exc:
             raise Unavailable(f"could not append to {self.path}: {exc}") from exc
         finally:
