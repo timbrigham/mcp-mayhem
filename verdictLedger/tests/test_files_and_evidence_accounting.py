@@ -802,4 +802,65 @@ def test_a_row_covering_nothing_earns_no_approved_exemption(ledger):
                               files=files, ref="t", admission=["pdf_coupling"])
     row = next(r for r in inv["rows"] if r["step"] == "pdf_coupling")
 
-    assert row["evidence_stale"] == 1
+    # ⚠ CHANGED 2026-12-01 BY RULING, NOT LOOSENED: this asserted `evidence_stale == 1`. Evidence
+    # now counts only from COVERING records, and this row has none, so no producer of a live
+    # verdict exists to be stale and the `all()`-over-empty route is unreachable from here.
+    # What must still hold is that the row BLOCKS, for the reason that is actually true.
+    assert row["status"] == "STALE"
+    assert row["subjects_covered"] == 0 and row["subjects_stale"] == 1
+    assert row["evidence_stale"] == 0
+
+
+# -- ⛔⛔ only the producers of verdicts that still count (ruling, Tim, 2026-12-01) ----------
+
+def _adv(rid, rev, subjects, evidence):
+    rec = good(step="pdf_coupling", verdict="PASS",
+               basis={"kind": "tree", "value": "t", "resolved_from": "explicit"},
+               subjects=[{"path": p, "git_blob_id": b} for p, b in subjects],
+               evidence=[{"path": p, "git_blob_id": b} for p, b in evidence])
+    rec["id"], rec["revision"] = rid, rev
+    return rec
+
+
+def _row(ledger, files, records):
+    inv = inventory_mod.build(config=ledger.config, records=records, action="push",
+                              files=files, ref="t", admission=["pdf_coupling"])
+    return next(r for r in inv["rows"] if r["step"] == "pdf_coupling")
+
+
+def test_a_foreign_producer_cited_only_by_a_superseded_record_does_not_stale_the_step(ledger):
+    """⛔⛔ ZP's `adversary`, 2026-12-01: covered in full, STALE on a brief that only a record no
+    longer covering anything had cited. The honest re-review could not clear it; only a record
+    claiming the foreign brief's CURRENT blob could. `old` cited `foreign.md`; `new` re-judged the
+    same subject at the same bytes under the step's own brief and now supplies the coverage."""
+    files = {"one.pdf": "p1", "brief.md": "b1", "foreign.md": "MOVED"}
+    old = _adv("pdf_coupling@t#0", 0, [("one.pdf", "p0")], [("brief.md", "b1"), ("foreign.md", "f0")])
+    new = _adv("pdf_coupling@t#1", 1, [("one.pdf", "p1")], [("brief.md", "b1")])
+    row = _row(ledger, files, [old, new])
+    assert row["subjects_covered"] == 1, "fixture: new must cover one.pdf"
+    assert row["evidence_stale"] == 0, row.get("evidence_moved")
+    assert row["status"] == "SATISFIED"
+
+
+def test_a_foreign_producer_cited_by_a_COVERING_record_still_stales_it(ledger):
+    """⚠ THE CONTROL. Narrowing the set must not drop a producer a live verdict came from:
+    the four covering records on ZP HEAD that cite copy-editor.md keep the row STALE."""
+    files = {"one.pdf": "p1", "two.pdf": "p2", "brief.md": "b1", "foreign.md": "MOVED"}
+    a = _adv("pdf_coupling@t#0", 0, [("one.pdf", "p1")], [("brief.md", "b1"), ("foreign.md", "f0")])
+    b = _adv("pdf_coupling@t#1", 1, [("two.pdf", "p2")], [("brief.md", "b1")])
+    row = _row(ledger, files, [a, b])
+    assert row["subjects_covered"] == 2
+    assert row["status"] == "STALE"
+    assert row["evidence_moved"] == ["foreign.md"]
+
+
+def test_evidence_without_a_blob_is_not_a_producer_that_can_move(ledger):
+    """The index ignores evidence with no `git_blob_id` (nothing to compare), so the live set must
+    too. Otherwise a legacy path-only citation stales the step forever: no record can cite a blob
+    for it that the index would ever record. Survived as a mutant until this test, 2026-12-01."""
+    files = {"one.pdf": "p1", "brief.md": "b1", "foreign.md": "ANY"}
+    rec = _adv("pdf_coupling@t#0", 0, [("one.pdf", "p1")], [("brief.md", "b1")])
+    rec["evidence"].append({"path": "foreign.md"})
+    row = _row(ledger, files, [rec])
+    assert row["subjects_covered"] == 1
+    assert row["evidence_stale"] == 0, row.get("evidence_moved")

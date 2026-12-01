@@ -874,7 +874,24 @@ def build(*, config, records, action: str, files: dict,
             _approved_blobs |= set(_live_a)
 
         ev_stale, ev_moved, ev_unapproved = 0, [], []
-        for path in sorted(ev_set):
+        # ⛔⛔ ONLY THE PRODUCERS OF VERDICTS THAT STILL COUNT. Ruling, Tim, 2026-12-01. This
+        # looped over `ev_set`: every evidence path ANY record for the step had EVER cited,
+        # superseded and non-covering records included. So one foreign path cited once stayed in
+        # the set for good, and the step could clear only through a record citing that path's
+        # blob at the ref, i.e. claiming a brief the reviewers never used. Measured on ZP HEAD
+        # 2cd7ac9f: `adversary` 413/413 covered, STALE on `.claude/commands/copy-editor.md`
+        # (cited by ~27 records). Superseding the one record that added it changed nothing, and a
+        # simulated honest re-review of the 10 subjects whose COVERING records cite it still read
+        # STALE. Scoped to the covering records, the same row is STALE today (those 4 records are
+        # real) and CLEARS after that re-review. Simulated over all 28 steps with evidence at that
+        # HEAD: the only other row that moved was the retired `pdf_coupling`.
+        # ⚠ The per-path test below is unchanged, including its at-ref forgiveness (any record
+        # citing the ref's blob clears the path), which is still global. Only the set of paths
+        # asked about narrowed. `ev_set` itself still feeds `unscoped` above, unchanged.
+        _ev_live = {e.get("path") for _p, _r in covered_recs
+                    for e in (_r.get("evidence") or [])
+                    if e.get("path") and e.get("git_blob_id")}   # what the fold indexes
+        for path in sorted(_ev_live):
             if path not in files:
                 continue
             # The at-ref route is closed to a pinned module whose blob here is not approved.
