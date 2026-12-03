@@ -1,0 +1,260 @@
+"""Behaviour of the index: query modes, honest counts, coverage states, incremental rescans."""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from pathlib import Path
+
+import pytest
+
+from notes_core.index import NotesError, Store, blocks, glob_to_regex
+
+
+def _write(p: Path, text: str, raw: bytes | None = None) -> None:
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes(raw if raw is not None else text.encode("utf-8"))
+
+
+@pytest.fixture
+def env(tmp_path):
+    notes = tmp_path / "notes"
+    _write(notes / "a.md", "# Title\n\nThe four poles meet at the still point.\n\n"
+                           "A bounce then some words here and epsilon later.\n")
+    _write(notes / "sub" / "tim_rulings_1.md", "Ruling: the ordinal ε₀ is the bound.\n"
+                                                "Second line says x ⊥ y in ℤ.\n")
+    _write(notes / "sub" / "other.md", "poles poles poles\n\nfirst-steps invariant landed\n")
+    _write(notes / "skip.txt", "four poles in a txt file is not included\n")
+    _write(notes / ".lake" / "x.md", "four poles inside an excluded tree\n")
+    _write(notes / "crlf.md", "", raw="﻿line one\r\n\r\nfour poles on line three\r\n"
+                                      .encode("utf-8"))
+    mem = tmp_path / "memory"
+    _write(mem / "m.md", "memory mentions four poles too\n")
+    cfg = tmp_path / "cfg" / "roots.json"
+    _write(cfg, json.dumps({"roots": [
+        {"name": "notes", "path": str(notes), "include": ["**/*.md"], "exclude": [".lake/**"]},
+        {"name": "memory", "path": str(mem), "include": ["*.md"]},
+    ]}))
+    store = Store(cfg, tmp_path / "db" / "index.sqlite3")
+    return store, notes, mem, tmp_path
+
+
+def test_blocks_split_on_blank_lines_and_cap():
+    assert blocks("a\nb\n\n\nc\n") == [(1, 2, "a\nb"), (5, 5, "c")]
+    long = "\n".join("x%d" % i for i in range(95))
+    got = blocks(long)
+    assert [(a, b) for a, b, _ in got] == [(1, 40), (41, 80), (81, 95)]
+
+
+def test_glob_semantics():
+    assert glob_to_regex("**/*.md").match("a.md") and glob_to_regex("**/*.md").match("x/y/a.md")
+    assert not glob_to_regex("*.md").match("x/a.md")
+    assert glob_to_regex("sub/tim_rulings_*.md").match("SUB/Tim_Rulings_9.md")
+    assert glob_to_regex(".lake/**").match(".lake/")
+
+
+def test_never_indexed_is_a_refusal_not_an_empty_list(env):
+    store, *_ = env
+    with pytest.raises(NotesError) as e:
+        store.search("poles", fresh=False)
+    assert e.value.error_type == "unavailable" and "never_indexed" in str(e.value)
+
+
+def test_phrase_counts_and_exclusions(env):
+    store, *_ = env
+    out = store.search('"four poles"')
+    paths = sorted((r["root"], r["path"]) for r in out["results"])
+    # .lake excluded, .txt not included, memory counted: exact count is the claim.
+    assert paths == [("memory", "m.md"), ("notes", "a.md"), ("notes", "crlf.md")]
+    assert out["total"] == 3 and out["total_files"] == 3 and out["truncated"] == 0
+    assert out["complete"] is True
+    assert set(out["coverage"]) == {"notes", "memory"}
+
+
+def test_limit_truncates_but_total_stays_exact(env):
+    store, *_ = env
+    out = store.search('"four poles"', limit=1)
+    assert out["total"] == 3 and out["returned"] == 1 and out["truncated"] == 2
+    counts = store.search('"four poles"', limit=0)
+    assert counts["total"] == 3 and counts["results"] == []
+
+
+def test_line_numbers_including_crlf_and_bom(env):
+    store, *_ = env
+    by = {r["path"]: r for r in store.search('"four poles"', roots=["notes"])["results"]}
+    assert by["a.md"]["line"] == 3 and by["a.md"]["line_located"] is True
+    assert by["crlf.md"]["line"] == 3
+
+
+def test_near_and_prefix_and_stem(env):
+    store, *_ = env
+    assert store.search("NEAR(bounce epsilon, 10)")["total"] == 1
+    assert store.search("NEAR(bounce epsilon, 2)")["total"] == 0
+    assert store.search("ordin*")["total"] == 1
+    assert store.search("pole")["total"] == 0              # words: no stemming
+    assert store.search("pole", mode="stem")["total_files"] == 4
+
+
+def test_unicode_and_substring(env):
+    store, *_ = env
+    assert store.search("ε₀")["total"] == 1
+    assert store.search("ℤ")["total"] == 1
+    out = store.search("⊥", mode="substring")
+    assert out["total"] == 1 and out["results"][0]["line"] == 2
+    assert "[⊥]" in out["results"][0]["snippet"]
+
+
+def test_hyphen_needs_quotes_and_syntax_error_is_usage(env):
+    store, *_ = env
+    assert store.search('"first-steps"')["total"] == 1
+    with pytest.raises(NotesError) as e:
+        store.search('"unbalanced')
+    assert e.value.error_type == "usage" and "substring" in e.value.satisfied_when
+
+
+def test_path_glob_and_roots_filters(env):
+    store, *_ = env
+    out = store.search("ε₀", path_glob="**/tim_rulings_*.md")
+    assert out["total"] == 1
+    assert store.search("ε₀", path_glob="tim_rulings_*.md")["total"] == 0  # * stays in folder
+    assert store.search('"four poles"', roots=["memory"])["total"] == 1
+    with pytest.raises(NotesError) as e:
+        store.search("x", roots=["nope"])
+    assert e.value.error_type == "usage"
+
+
+def test_group_by_file(env):
+    store, *_ = env
+    out = store.search("poles", group_by_file=True)
+    assert out["unit"] == "files" and out["total_files"] == out["returned"] == 4
+    assert all("blocks" in r for r in out["results"])
+
+
+def test_incremental_rescan_add_change_delete(env):
+    store, notes, *_ = env
+    store.scan()
+    _write(notes / "new.md", "a brand new zebracorn\n")
+    (notes / "sub" / "other.md").unlink()
+    p = notes / "a.md"
+    _write(p, "rewritten without the phrase\n")
+    st = p.stat()
+    os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns + 10_000_000))
+    scans = {s["root"]: s for s in store.scan(["notes"])}
+    assert scans["notes"]["changed"] == 2 and scans["notes"]["removed"] == 1
+    assert store.search("zebracorn")["total"] == 1
+    assert store.search('"first-steps"')["total"] == 0
+    assert store.search('"four poles"', roots=["notes"])["total"] == 1   # only crlf.md now
+
+
+def test_fresh_search_sees_a_file_saved_a_moment_ago(env):
+    store, notes, *_ = env
+    store.scan()
+    _write(notes / "just_now.md", "quokkaphrase appears\n")
+    assert store.search("quokkaphrase", fresh=False)["total"] == 0
+    assert store.search("quokkaphrase")["total"] == 1
+
+
+def test_missing_root_refuses_as_config(env):
+    store, notes, mem, tmp = env
+    store.scan()
+    for f in mem.iterdir():
+        f.unlink()
+    mem.rmdir()
+    with pytest.raises(NotesError) as e:
+        store.search("poles")
+    assert e.value.error_type == "config" and "memory=missing" in str(e.value)
+    assert store.search("poles", roots=["notes"])["total"] > 0
+
+
+def test_stale_root_answers_incomplete(env, monkeypatch):
+    store, *_ = env
+    store.scan()
+    monkeypatch.setattr(time, "time", lambda real=time.time: real() + 10_000)
+    out = store.search("poles", fresh=False)
+    assert out["complete"] is False and out["coverage"]["notes"]["state"] == "stale"
+
+
+def test_index_refused_inside_a_root_or_a_git_tree(env):
+    store, notes, mem, tmp = env
+    with pytest.raises(NotesError) as e:
+        Store(store.config_path, notes / "idx.sqlite3")
+    assert e.value.error_type == "config" and "inside root" in str(e.value)
+    repo = tmp / "repo"
+    (repo / ".git").mkdir(parents=True)
+    with pytest.raises(NotesError) as e:
+        Store(store.config_path, repo / "deep" / "idx.sqlite3")
+    assert "git work tree" in str(e.value)
+
+
+def test_config_errors_are_config(tmp_path):
+    with pytest.raises(NotesError) as e:
+        Store(tmp_path / "missing.json", tmp_path / "db" / "i.sqlite3")
+    assert e.value.error_type == "config"
+    cfg = tmp_path / "empty.json"
+    cfg.write_text('{"roots": []}', encoding="utf-8")
+    with pytest.raises(NotesError) as e:
+        Store(cfg, tmp_path / "db" / "i.sqlite3")
+    assert "names no roots" in str(e.value)
+
+
+def test_a_root_whose_path_changed_drops_its_old_rows(env):
+    store, notes, mem, tmp = env
+    store.scan()
+    other = tmp / "other"
+    _write(other / "o.md", "entirely different content\n")
+    cfg = json.loads(store.config_path.read_text(encoding="utf-8"))
+    cfg["roots"][1]["path"] = str(other)
+    store.config_path.write_text(json.dumps(cfg), encoding="utf-8")
+    s2 = Store(store.config_path, store.db_path)
+    with pytest.raises(NotesError):
+        s2.search("memory", roots=["memory"], fresh=False)   # never_indexed under the new path
+    assert s2.search("memory", roots=["memory"])["total"] == 0
+    assert s2.search("entirely", roots=["memory"])["total"] == 1
+
+
+def test_an_unreadable_file_is_reported_and_marks_the_answer_incomplete(env, monkeypatch):
+    store, notes, *_ = env
+    real_open = open
+
+    def flaky(path, *a, **k):
+        if str(path).endswith("other.md"):
+            raise PermissionError("locked by another process")
+        return real_open(path, *a, **k)
+
+    monkeypatch.setattr("builtins.open", flaky)
+    out = store.search("poles")
+    assert out["complete"] is False and out["coverage"]["notes"]["skipped"] == 1
+    entries = store.status()["roots"]["notes"]["skipped_entries"]
+    assert entries == [{"path": "sub/other.md", "error": "locked by another process"}]
+
+
+def test_an_excluded_tree_is_pruned_not_walked(env, monkeypatch):
+    """`.lake` holds vendored Mathlib: excluding its files but still WALKING it would cost the
+    whole tree on every rescan, and the exclude filter alone would hide that completely."""
+    store, *_ = env
+    visited = []
+    real = os.scandir
+    monkeypatch.setattr(os, "scandir", lambda d: (visited.append(Path(d).name), real(d))[1])
+    store.scan(["notes"])
+    assert "sub" in visited and ".lake" not in visited
+
+
+def test_path_change_cannot_serve_old_text_for_a_same_named_file(env):
+    """A rescan alone would keep an old row whose relpath, size and mtime match a file under
+    the new path, so the old TEXT would answer for the new file. The drop on path change is
+    what prevents that."""
+    store, notes, mem, tmp = env
+    store.scan()
+    old = mem / "m.md"
+    other = tmp / "other"
+    new = other / "m.md"
+    body = old.read_bytes()
+    _write(new, "", raw=b"Z" * (len(body) - 1) + b"\n")
+    st = old.stat()
+    os.utime(new, ns=(st.st_atime_ns, st.st_mtime_ns))
+    cfg = json.loads(store.config_path.read_text(encoding="utf-8"))
+    cfg["roots"][1]["path"] = str(other)
+    store.config_path.write_text(json.dumps(cfg), encoding="utf-8")
+    s2 = Store(store.config_path, store.db_path)
+    assert s2.search('"four poles"', roots=["memory"])["total"] == 0

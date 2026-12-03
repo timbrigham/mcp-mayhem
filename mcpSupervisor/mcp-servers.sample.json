@@ -221,6 +221,33 @@
         "processName": "python*.exe",
         "cmdlineMatch": "reservoir_server.server"
       }
+    },
+    {
+      "_comment": "notesSearch: read-only full-text search over private notes. Roots come from NOTESSEARCH_CONFIG (default %LOCALAPPDATA%\\notesSearch\\roots.json; shape in notesSearch/config/roots.sample.json) and the index sits beside it. Keep both OUT of any git work tree (the server refuses an index inside one): never point them at .mcp-local, which the backup pushes. The host must be loopback; the server refuses anything else.",
+      "name": "notesSearch",
+      "host": "127.0.0.1",
+      "port": 8016,
+      "healthPath": "/mcp",
+      "kind": "process",
+      "start": {
+        "exe": "python",
+        "args": [
+          "-m",
+          "notes_server.server"
+        ],
+        "workingDir": "${McpRoot}\\..\\notesSearch",
+        "env": {
+          "PYTHONPATH": "${McpRoot}\\..\\notesSearch",
+          "NOTESSEARCH_HOST": "127.0.0.1",
+          "NOTESSEARCH_PORT": "8016"
+        }
+      },
+      "requiredEnv": [],
+      "identity": {
+        "_comment": "cmdlineMatch MUST be unique across servers: 'notes_server.server' neither contains nor is contained in any other entry's match.",
+        "processName": "python*.exe",
+        "cmdlineMatch": "notes_server.server"
+      }
     }
   ]
 }

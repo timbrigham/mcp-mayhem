@@ -1,0 +1,23 @@
+{
+  "_comment": "SAMPLE. Copy to %LOCALAPPDATA%\\notesSearch\\roots.json (or wherever NOTESSEARCH_CONFIG points) and set real paths. The real file stays OUT of this public repo: it names private folders. Globs are relative to the root and '/'-separated: '*' stays inside one folder, '**/' crosses folders, matching is case-insensitive. An exclude that matches a folder ('.lake/**') prunes it without walking it. Changing this file needs a server restart; a root whose path changed is re-indexed from scratch.",
+  "rescan_seconds": 60,
+  "roots": [
+    {
+      "name": "private-notes",
+      "path": "C:\\path\\to\\notes",
+      "include": ["**/*.md"],
+      "exclude": [".git/**"]
+    },
+    {
+      "name": "claude-memory",
+      "path": "C:\\Users\\you\\.claude\\projects\\<project>\\memory",
+      "include": ["*.md"]
+    },
+    {
+      "name": "repo-prose",
+      "path": "C:\\path\\to\\repo",
+      "include": ["*.md", "docs/**/*.md"],
+      "exclude": [".git/**", ".lake/**", "node_modules/**"]
+    }
+  ]
+}

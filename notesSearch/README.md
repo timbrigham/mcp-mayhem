@@ -1,0 +1,62 @@
+# notesSearch
+
+Read-only full-text search over private notes, served to this host only. SQLite FTS5 from the
+Python standard library; no third-party dependency beyond the `mcp` SDK every server here uses.
+
+Built 2026-12-03. The need was measured by the ZeroParadox session: "has this been said before"
+sweeps over ~8,200 notes files took three to eight minutes each, and the harness Grep timed out
+on the folder. Over the same 8,860 files this answers in about a quarter of a second.
+
+## Guarantees, and where each is enforced
+
+| Guarantee | Enforced by |
+|---|---|
+| Never writes into an indexed tree | The only source-file access is `open(path, "rb")` and `os.scandir`; there is no write path to switch off. `tests/test_read_only.py` snapshots bytes and mtimes around a full index, and statically checks the module. |
+| The index never leaves the host | `Store` refuses an index path inside any indexed root or any git work tree. The default is `%LOCALAPPDATA%\notesSearch\index.sqlite3`. Never `.mcp-local`, which the supervisor pushes to GitHub. |
+| Response bodies are not logged | `main()` forces `ZPLOG_ENABLED=0`: the shared call log records bodies into `.mcp-local`. |
+| Only this host can connect | The server refuses to start on a non-loopback `NOTESSEARCH_HOST`. |
+| Absence is never an empty list | A root that was never indexed, is missing, or errored is a refusal naming it. A stale root or a skipped file answers with `complete: false`. |
+| Counts are exact | `total` (paragraphs) and `total_files` are `COUNT`s, independent of `limit`; `truncated` says how many were not returned. |
+
+## Tools
+
+- `search(query, mode, roots, path_glob, limit, offset, group_by_file, fresh)`
+- `status()`: per-root state (`indexed`, `stale`, `never_indexed`, `missing`, `error`), last scan
+  time (UTC), file counts, skipped files with reasons.
+- `reindex(roots)`: rescan now. Incremental, by size and mtime.
+
+`search` rescans its roots before answering by default (`fresh`), about 0.2 s when nothing
+changed, so a note saved a moment ago is found. A background rescan also runs every
+`rescan_seconds`.
+
+## Query syntax
+
+Modes `words` (default) and `stem` take FTS5 syntax, case-insensitive:
+
+    four poles                  both words in one paragraph
+    "four poles"                exact phrase
+    NEAR(bounce epsilon, 10)    within 10 words
+    reconstr*                   prefix
+    ruling OR rulings, NOT      operators in capitals
+    "first-steps"               anything with a hyphen or punctuation must be quoted
+
+`stem` adds Porter stemming (English). `substring` matches the query literally, anywhere: use it
+for symbols such as `⊥` and `→`, which the word modes treat as separators. `ε₀` and `ℤ` are
+letters and work in every mode.
+
+The unit is a paragraph: a run of non-blank lines, split at 40 lines. Phrase and NEAR match
+within one paragraph. Each result has the file path and the line where a query term appears
+(`line_located: false` means only the paragraph's first line is known).
+
+## Configuration
+
+Copy `config/roots.sample.json` to `%LOCALAPPDATA%\notesSearch\roots.json` (or set
+`NOTESSEARCH_CONFIG`) and set the real paths. The real file stays out of this public repository.
+Restart the server after editing. A root whose path changed is re-indexed from scratch.
+
+    python -m notes_server.server          # port 8016 (NOTESSEARCH_PORT)
+    mcpSupervisor\mcp.ps1 restart notesSearch
+
+## Tests
+
+    cd notesSearch && python -m pytest -q

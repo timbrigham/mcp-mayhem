@@ -1,0 +1,542 @@
+"""Full-text index over private Markdown (and other text) trees, kept ON THIS HOST.
+
+Built 2026-12-03 at Tim's request. The need was measured by the ZeroParadox session on
+2026-12-02: "familiar" sweeps (has-this-been-said-before) over ~8,200 notes files took three to
+eight minutes each, Claude Code's Grep timed out on the notes folder, and agents fell back to
+shell grep plus positive controls to prove coverage. markdown-vault-mcp was vetted first and
+declined (one source dir; read-only is an env flag defaulting OFF in a package that also ships
+git push, webhooks and writer tools; 79k lines on a different MCP stack).
+
+THREE PROPERTIES ARE THE WHOLE POINT, and each is enforced in code rather than in config:
+
+1. READ-ONLY ON THE INDEXED TREES BY CONSTRUCTION. The only operation this module performs on a
+   source file is `open(path, "rb")` and `os.scandir`. There is no write path to disable.
+   tests/test_read_only.py snapshots every byte and mtime before and after a full index.
+2. THE INDEX NEVER LEAVES THE HOST. It holds copies of private text, so `Store` refuses an index
+   path inside ANY git work tree. That is not hypothetical: mcp-mayhem's `.mcp-local/` is the
+   obvious home for run data and is pushed to GitHub by the supervisor's backup.
+3. ABSENCE IS NEVER AN EMPTY LIST. A root that was never indexed, or whose path is missing, is a
+   REFUSAL naming the root, not zero results. A stale root or a skipped file answers with
+   `complete: false`. `total` is an exact COUNT, independent of `limit`.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sqlite3
+import threading
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Iterable, Optional
+
+# A block longer than this is split. Phrase and NEAR match WITHIN a block, so this is also the
+# widest span a NEAR query can bridge. Measured on the notes: most paragraphs are 1-10 lines.
+MAX_BLOCK_LINES = 40
+DEFAULT_RESCAN_SECONDS = 60
+MODES = ("words", "stem", "substring")
+SCHEMA_VERSION = 1
+
+
+class NotesError(Exception):
+    """A deliberate refusal: `what` failed, and `satisfied_when` says what would succeed."""
+
+    def __init__(self, what: str, satisfied_when: str, error_type: str = "usage"):
+        super().__init__(what)
+        self.satisfied_when = satisfied_when
+        self.error_type = error_type
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+# ---------------------------------------------------------------------------- globs
+
+def glob_to_regex(pattern: str) -> re.Pattern:
+    """`**/` = any number of directories (including none), `**` = anything, `*` = anything but
+    `/`, `?` = one char but `/`. Case-insensitive, because this is Windows and a pattern that
+    misses `Notes/` for `notes/` would quietly under-cover. Paths are always `/`-separated."""
+    p = pattern.replace("\\", "/")
+    out, i = [], 0
+    while i < len(p):
+        if p.startswith("**/", i):
+            out.append("(?:.*/)?"); i += 3
+        elif p.startswith("**", i):
+            out.append(".*"); i += 2
+        elif p[i] == "*":
+            out.append("[^/]*"); i += 1
+        elif p[i] == "?":
+            out.append("[^/]"); i += 1
+        else:
+            out.append(re.escape(p[i])); i += 1
+    return re.compile("^" + "".join(out) + "$", re.IGNORECASE)
+
+
+# ---------------------------------------------------------------------------- config
+
+@dataclass
+class Root:
+    name: str
+    path: Path
+    include: list[str]
+    exclude: list[str] = field(default_factory=list)
+
+    def __post_init__(self):
+        self._inc = [glob_to_regex(g) for g in self.include]
+        self._exc = [glob_to_regex(g) for g in self.exclude]
+
+    def wants(self, rel: str) -> bool:
+        return any(r.match(rel) for r in self._inc) and not any(r.match(rel) for r in self._exc)
+
+    def prunes(self, rel_dir: str) -> bool:
+        # ".lake/**" matches ".lake/" because `.*` matches empty, so the whole subtree is skipped
+        # without being walked. Measured: the ZeroParadox .lake holds the vendored Mathlib.
+        return any(r.match(rel_dir + "/") for r in self._exc)
+
+
+def load_config(path: Path) -> tuple[list[Root], int]:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        raise NotesError(
+            "no roots config at %s" % path,
+            "a JSON file exists at NOTESSEARCH_CONFIG (default %%LOCALAPPDATA%%\\notesSearch\\"
+            "roots.json) shaped like notesSearch/config/roots.sample.json", "config")
+    except (OSError, ValueError) as exc:
+        raise NotesError("roots config %s could not be read: %s" % (path, exc),
+                         "the file is readable UTF-8 JSON shaped like roots.sample.json",
+                         "config")
+    roots, seen = [], set()
+    for i, r in enumerate(raw.get("roots") or []):
+        if not isinstance(r, dict) or not r.get("name") or not r.get("path") or not r.get("include"):
+            raise NotesError("roots[%d] lacks name, path or include" % i,
+                             "every root has a unique `name`, an absolute `path` and a non-empty "
+                             "`include` glob list", "config")
+        if r["name"] in seen:
+            raise NotesError("root name %r is used twice" % r["name"],
+                             "root names are unique", "config")
+        seen.add(r["name"])
+        roots.append(Root(r["name"], Path(r["path"]), list(r["include"]),
+                          list(r.get("exclude") or [])))
+    if not roots:
+        # An empty admission set is its own state, never "everything is covered".
+        raise NotesError("roots config %s names no roots" % path,
+                         "`roots` lists at least one root", "config")
+    return roots, int(raw.get("rescan_seconds") or DEFAULT_RESCAN_SECONDS)
+
+
+def enclosing_git_tree(p: Path) -> Optional[Path]:
+    """The nearest ancestor holding `.git` (a dir, or a file for worktrees/submodules)."""
+    for d in [p, *p.parents]:
+        if (d / ".git").exists():
+            return d
+    return None
+
+
+# ---------------------------------------------------------------------------- text
+
+def decode(data: bytes) -> tuple[str, bool]:
+    """UTF-8 with the BOM stripped. A file that is not valid UTF-8 is still indexed, with
+    replacement characters, and REPORTED (`decode_replaced`) rather than skipped silently."""
+    if data.startswith(b"\xef\xbb\xbf"):
+        data = data[3:]
+    try:
+        return data.decode("utf-8"), False
+    except UnicodeDecodeError:
+        return data.decode("utf-8", errors="replace"), True
+
+
+def blocks(text: str) -> list[tuple[int, int, str]]:
+    """Maximal runs of non-blank lines, split at MAX_BLOCK_LINES: (first_line, last_line, text),
+    1-based. `splitlines` treats \\r\\n, \\r and \\n alike, so CRLF files number correctly."""
+    out, cur, start = [], [], 0
+    for n, line in enumerate(text.splitlines(), 1):
+        if line.strip():
+            if not cur:
+                start = n
+            cur.append(line)
+            if len(cur) == MAX_BLOCK_LINES:
+                out.append((start, n, "\n".join(cur))); cur = []
+        elif cur:
+            out.append((start, n - 1, "\n".join(cur))); cur = []
+    if cur:
+        out.append((start, start + len(cur) - 1, "\n".join(cur)))
+    return out
+
+
+_FTS_WORD = re.compile(r'"([^"]*)"|([^\s()"]+)')
+_OPERATORS = {"AND", "OR", "NOT", "NEAR"}
+
+
+def query_terms(query: str, mode: str) -> list[str]:
+    """Best-effort terms for LOCATING the matching line inside a block. Never used to decide
+    whether a block matched: FTS5 decides that. The result says `line_located` either way."""
+    if mode == "substring":
+        return [query.casefold()]
+    terms = []
+    for phrase, bare in _FTS_WORD.findall(query):
+        for w in (phrase.split() if phrase else [bare]):
+            w = re.sub(r"^NEAR\(|[(),^]|^[\w-]+:", "", w).rstrip("*")
+            if not w or w.upper() in _OPERATORS or w.isdigit() and not phrase:
+                continue
+            if mode == "stem" and len(w) > 4:
+                w = w[: max(4, len(w) - 3)]
+            terms.append(w.casefold())
+    return terms
+
+
+def locate(text: str, start_line: int, terms: list[str]) -> tuple[int, bool]:
+    for off, line in enumerate(text.split("\n")):
+        low = line.casefold()
+        if any(t in low for t in terms):
+            return start_line + off, True
+    return start_line, False
+
+
+def excerpt(text: str, needle: str, width: int = 90) -> str:
+    i = text.casefold().find(needle.casefold())
+    if i < 0:
+        return text[: 2 * width].replace("\n", " ")
+    a, b = max(0, i - width), min(len(text), i + len(needle) + width)
+    return (("…" if a else "") + text[a:i] + "[" + text[i:i + len(needle)] + "]"
+            + text[i + len(needle):b] + ("…" if b < len(text) else "")).replace("\n", " ")
+
+
+# ---------------------------------------------------------------------------- store
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS roots(
+    name TEXT PRIMARY KEY, path TEXT NOT NULL, state TEXT NOT NULL,
+    scan_started TEXT, scan_completed TEXT, scan_completed_epoch REAL,
+    files INTEGER DEFAULT 0, skipped TEXT DEFAULT '[]', last_error TEXT);
+CREATE TABLE IF NOT EXISTS files(
+    id INTEGER PRIMARY KEY, root TEXT NOT NULL, relpath TEXT NOT NULL,
+    mtime_ns INTEGER NOT NULL, size INTEGER NOT NULL, lines INTEGER NOT NULL,
+    decode_replaced INTEGER NOT NULL, indexed_at TEXT NOT NULL, UNIQUE(root, relpath));
+CREATE TABLE IF NOT EXISTS chunks(
+    id INTEGER PRIMARY KEY, file_id INTEGER NOT NULL, start_line INTEGER NOT NULL,
+    end_line INTEGER NOT NULL, text TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS chunks_file ON chunks(file_id);
+CREATE VIRTUAL TABLE IF NOT EXISTS fts_words USING fts5(
+    text, content='chunks', content_rowid='id', tokenize='unicode61 remove_diacritics 0');
+CREATE VIRTUAL TABLE IF NOT EXISTS fts_stem USING fts5(
+    text, content='chunks', content_rowid='id', tokenize='porter unicode61 remove_diacritics 0');
+"""
+_FTS_TABLES = ("fts_words", "fts_stem")
+
+
+class Store:
+    def __init__(self, config_path: Path, db_path: Path):
+        self.config_path = Path(config_path)
+        self.db_path = Path(db_path).resolve()
+        self.roots, self.rescan_seconds = load_config(self.config_path)
+        self.by_name = {r.name: r for r in self.roots}
+        for r in self.roots:
+            rp = r.path.resolve()
+            if self.db_path == rp or rp in self.db_path.parents:
+                raise NotesError(
+                    "index %s is inside root %r (%s)" % (self.db_path, r.name, rp),
+                    "NOTESSEARCH_DB names a path outside every indexed root: the server never "
+                    "writes into what it indexes", "config")
+        tree = enclosing_git_tree(self.db_path.parent)
+        if tree is not None:
+            raise NotesError(
+                "index %s is inside the git work tree %s" % (self.db_path, tree),
+                "NOTESSEARCH_DB names a path in no git work tree (default %LOCALAPPDATA%\\"
+                "notesSearch\\index.sqlite3). The index holds copies of private text, and a work "
+                "tree is one `git add` from a push: mcp-mayhem's .mcp-local is backed up to "
+                "GitHub.", "config")
+        self._scan_lock = threading.Lock()
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        with self._connect() as c:
+            c.executescript(_SCHEMA)
+            c.execute("INSERT OR IGNORE INTO meta VALUES('schema', ?)", (str(SCHEMA_VERSION),))
+            # A root whose configured path changed is a DIFFERENT object under the same name:
+            # its old rows describe other files and must not answer for the new path.
+            for r in self.roots:
+                row = c.execute("SELECT path FROM roots WHERE name=?", (r.name,)).fetchone()
+                if row and row[0] != str(r.path):
+                    self._drop_root(c, r.name)
+                if not row or row[0] != str(r.path):
+                    c.execute("INSERT OR REPLACE INTO roots(name, path, state) VALUES(?,?,?)",
+                              (r.name, str(r.path), "never_indexed"))
+            gone = [n for (n,) in c.execute("SELECT name FROM roots")
+                    if n not in self.by_name]
+            for n in gone:
+                self._drop_root(c, n)
+                c.execute("DELETE FROM roots WHERE name=?", (n,))
+
+    def _connect(self) -> sqlite3.Connection:
+        c = sqlite3.connect(self.db_path, timeout=30)
+        c.execute("PRAGMA journal_mode=WAL")
+        c.execute("PRAGMA synchronous=NORMAL")
+        return c
+
+    # ------------------------------------------------------------------ indexing
+
+    def _delete_file(self, c: sqlite3.Connection, file_id: int) -> None:
+        for cid, text in c.execute("SELECT id, text FROM chunks WHERE file_id=?",
+                                   (file_id,)).fetchall():
+            for t in _FTS_TABLES:
+                c.execute("INSERT INTO %s(%s, rowid, text) VALUES('delete', ?, ?)" % (t, t),
+                          (cid, text))
+        c.execute("DELETE FROM chunks WHERE file_id=?", (file_id,))
+        c.execute("DELETE FROM files WHERE id=?", (file_id,))
+
+    def _drop_root(self, c: sqlite3.Connection, name: str) -> None:
+        for (fid,) in c.execute("SELECT id FROM files WHERE root=?", (name,)).fetchall():
+            self._delete_file(c, fid)
+
+    def _walk(self, root: Root) -> tuple[dict[str, tuple[int, int]], list[dict]]:
+        seen, skipped = {}, []
+        base = root.path
+        stack = [("", base)]
+        while stack:
+            rel_dir, d = stack.pop()
+            try:
+                entries = list(os.scandir(d))
+            except OSError as exc:
+                skipped.append({"path": rel_dir or ".", "error": str(exc)})
+                continue
+            for e in entries:
+                rel = (rel_dir + "/" + e.name) if rel_dir else e.name
+                try:
+                    # Never follow links or junctions: a link out of the root would index (and
+                    # report as covered) a tree nobody configured.
+                    if e.is_symlink() or (hasattr(e, "is_junction") and e.is_junction()):
+                        continue
+                    if e.is_dir(follow_symlinks=False):
+                        if not root.prunes(rel):
+                            stack.append((rel, e.path))
+                    elif e.is_file(follow_symlinks=False) and root.wants(rel):
+                        st = e.stat(follow_symlinks=False)
+                        seen[rel] = (st.st_mtime_ns, st.st_size)
+                except OSError as exc:
+                    skipped.append({"path": rel, "error": str(exc)})
+        return seen, skipped
+
+    def _scan_root(self, c: sqlite3.Connection, root: Root) -> dict:
+        started = _now()
+        c.execute("UPDATE roots SET scan_started=? WHERE name=?", (started, root.name))
+        if not root.path.is_dir():
+            # Rows are KEPT (the path may be a drive that comes back) but the state refuses.
+            c.execute("UPDATE roots SET state='missing', last_error=? WHERE name=?",
+                      ("path is not a directory: %s" % root.path, root.name))
+            return {"root": root.name, "state": "missing"}
+        seen, skipped = self._walk(root)
+        have = {rel: (fid, m, s) for fid, rel, m, s in c.execute(
+            "SELECT id, relpath, mtime_ns, size FROM files WHERE root=?", (root.name,))}
+        removed = [have[r][0] for r in have.keys() - seen.keys()]
+        for fid in removed:
+            self._delete_file(c, fid)
+        changed = 0
+        stamp = _now()
+        for rel, (mtime, size) in seen.items():
+            old = have.get(rel)
+            if old and old[1] == mtime and old[2] == size:
+                continue
+            try:
+                with open(root.path / rel, "rb") as fh:     # the ONLY access to a source file
+                    data = fh.read()
+            except OSError as exc:
+                # The old rows (if any) stay, and the skip is reported: `complete` goes false.
+                skipped.append({"path": rel, "error": str(exc)})
+                continue
+            text, replaced = decode(data)
+            if old:
+                self._delete_file(c, old[0])
+            cur = c.execute(
+                "INSERT INTO files(root, relpath, mtime_ns, size, lines, decode_replaced, "
+                "indexed_at) VALUES(?,?,?,?,?,?,?)",
+                (root.name, rel, mtime, size, len(text.splitlines()), int(replaced), stamp))
+            fid = cur.lastrowid
+            for a, b, t in blocks(text):
+                cid = c.execute("INSERT INTO chunks(file_id, start_line, end_line, text) "
+                                "VALUES(?,?,?,?)", (fid, a, b, t)).lastrowid
+                for tbl in _FTS_TABLES:
+                    c.execute("INSERT INTO %s(rowid, text) VALUES(?,?)" % tbl, (cid, t))
+            changed += 1
+        files = c.execute("SELECT COUNT(*) FROM files WHERE root=?", (root.name,)).fetchone()[0]
+        c.execute("UPDATE roots SET state='indexed', scan_completed=?, scan_completed_epoch=?, "
+                  "files=?, skipped=?, last_error=NULL WHERE name=?",
+                  (_now(), time.time(), files, json.dumps(skipped), root.name))
+        return {"root": root.name, "state": "indexed", "files": files, "changed": changed,
+                "removed": len(removed), "skipped": len(skipped)}
+
+    def scan(self, names: Optional[Iterable[str]] = None, wait: float = 600) -> list[dict]:
+        """Incremental: only files whose (mtime, size) moved are re-read. One transaction per
+        root, so a reader sees a root either before or after a scan, never half of one."""
+        targets = [self.by_name[n] for n in names] if names else self.roots
+        if not self._scan_lock.acquire(timeout=wait):
+            raise NotesError("another scan is still running (first build of a large root)",
+                             "retry in a minute; status() shows each root's state",
+                             "unavailable")
+        try:
+            out = []
+            with self._connect() as c:
+                for r in targets:
+                    try:
+                        out.append(self._scan_root(c, r))
+                        c.commit()
+                    except Exception as exc:          # one bad root must not hide the others
+                        c.rollback()
+                        c.execute("UPDATE roots SET state='error', last_error=? WHERE name=?",
+                                  (repr(exc), r.name))
+                        c.commit()
+                        out.append({"root": r.name, "state": "error", "error": repr(exc)})
+            return out
+        finally:
+            self._scan_lock.release()
+
+    def run_background(self, stop: threading.Event) -> None:
+        while not stop.is_set():
+            try:
+                self.scan(wait=0)
+            except NotesError:
+                pass                                   # a query-triggered scan holds the lock
+            stop.wait(self.rescan_seconds)
+
+    # ------------------------------------------------------------------ reading
+
+    def coverage(self, c: sqlite3.Connection, names: list[str]) -> dict:
+        stale_after = max(3 * self.rescan_seconds, 300)
+        out = {}
+        for n in names:
+            state, completed, epoch, files, skipped, err = c.execute(
+                "SELECT state, scan_completed, scan_completed_epoch, files, skipped, last_error "
+                "FROM roots WHERE name=?", (n,)).fetchone()
+            if state == "indexed" and epoch and time.time() - epoch > stale_after:
+                state = "stale"
+            out[n] = {"state": state, "as_of": completed, "files": files,
+                      "skipped": len(json.loads(skipped or "[]")), "path": str(self.by_name[n].path)}
+            if err:
+                out[n]["error"] = err
+        return out
+
+    def _resolve_roots(self, roots: Optional[list[str]]) -> list[str]:
+        if not roots:
+            return [r.name for r in self.roots]
+        unknown = [n for n in roots if n not in self.by_name]
+        if unknown:
+            raise NotesError("unknown root(s): %s" % ", ".join(unknown),
+                             "`roots` names only configured roots: %s"
+                             % ", ".join(self.by_name), "usage")
+        return list(roots)
+
+    def search(self, query: str, mode: str = "words", roots: Optional[list[str]] = None,
+               path_glob: Optional[str] = None, limit: int = 20, offset: int = 0,
+               group_by_file: bool = False, fresh: bool = True) -> dict:
+        if mode not in MODES:
+            raise NotesError("mode %r is not one of %s" % (mode, ", ".join(MODES)),
+                             "mode is 'words' (default), 'stem' or 'substring'", "usage")
+        if not query or not query.strip():
+            raise NotesError("empty query", "`query` is non-empty", "usage")
+        if not 0 <= limit <= 1000 or offset < 0:
+            raise NotesError("limit %d / offset %d out of range" % (limit, offset),
+                             "0 <= limit <= 1000 and offset >= 0", "usage")
+        names = self._resolve_roots(roots)
+        if fresh:
+            self.scan(names, wait=20)
+        with self._connect() as c:
+            cov = self.coverage(c, names)
+            bad = {n: v["state"] for n, v in cov.items() if v["state"] in
+                   ("never_indexed", "missing", "error")}
+            if bad:
+                # NOT an empty result: these roots have no answer to give.
+                raise NotesError(
+                    "root(s) cannot answer: %s" % ", ".join("%s=%s" % kv for kv in bad.items()),
+                    "every requested root reads `indexed` in status(): a never_indexed root needs "
+                    "its first scan to finish, a missing one its path to exist, an error one the "
+                    "error in status() fixed. Or pass `roots` without them.",
+                    "unavailable" if set(bad.values()) == {"never_indexed"} else "config")
+
+            glob_rx = glob_to_regex(path_glob) if path_glob else None
+            c.create_function("pathok", 1, lambda p: 1 if glob_rx.match(p) else 0,
+                              deterministic=True)
+            where = ["f.root IN (%s)" % ",".join("?" * len(names))]
+            args: list = list(names)
+            if glob_rx:
+                where.append("pathok(f.relpath)")
+            needle = query.strip()
+            if mode == "substring":
+                folded = needle.casefold()
+                c.create_function("hit", 1, lambda t: 1 if folded in t.casefold() else 0,
+                                  deterministic=True)
+                src = "chunks c JOIN files f ON f.id = c.file_id"
+                where.insert(0, "hit(c.text)")
+                rank, snip = "f.root, f.relpath, c.start_line", "c.text"
+                qargs: list = []
+            else:
+                tbl = "fts_words" if mode == "words" else "fts_stem"
+                src = ("%s JOIN chunks c ON c.id = %s.rowid JOIN files f ON f.id = c.file_id"
+                       % (tbl, tbl))
+                where.insert(0, "%s MATCH ?" % tbl)
+                rank = "bm25(%s), f.relpath, c.start_line" % tbl
+                snip = "snippet(%s, 0, '[', ']', '…', 24)" % tbl
+                qargs = [needle]
+            sql_where = " WHERE " + " AND ".join(where)
+            try:
+                total, total_files = c.execute(
+                    "SELECT COUNT(*), COUNT(DISTINCT c.file_id) FROM " + src + sql_where,
+                    qargs + args).fetchone()
+                if group_by_file:
+                    rows = c.execute(
+                        "SELECT f.root, f.relpath, COUNT(*), MIN(c.start_line) FROM " + src
+                        + sql_where + " GROUP BY f.id ORDER BY COUNT(*) DESC, f.relpath "
+                        "LIMIT ? OFFSET ?", qargs + args + [limit, offset]).fetchall()
+                else:
+                    rows = c.execute(
+                        "SELECT f.root, f.relpath, c.start_line, c.end_line, c.text, " + snip
+                        + " FROM " + src + sql_where + " ORDER BY " + rank + " LIMIT ? OFFSET ?",
+                        qargs + args + [limit, offset]).fetchall()
+            except sqlite3.OperationalError as exc:
+                raise NotesError(
+                    "query rejected by FTS5: %s" % exc,
+                    "the query is FTS5 syntax: bare words are ANDed; \"exact phrase\"; "
+                    "NEAR(a b, 10); prefix*; OR / NOT in capitals. A word with a hyphen or other "
+                    "punctuation goes in double quotes (\"first-steps\"). For a literal string or "
+                    "a math symbol like ⊥ use mode='substring'.", "usage")
+
+        terms = query_terms(needle, mode)
+        results = []
+        for row in rows:
+            root, rel = row[0], row[1]
+            item = {"root": root, "path": rel,
+                    "abs_path": str(self.by_name[root].path / rel)}
+            if group_by_file:
+                item.update(blocks=row[2], first_line=row[3])
+            else:
+                line, located = locate(row[4], row[2], terms)
+                item.update(line=line, line_located=located, block=[row[2], row[3]],
+                            snippet=excerpt(row[4], needle) if mode == "substring"
+                            else row[5].replace("\n", " "))
+            results.append(item)
+        complete = all(v["state"] == "indexed" and v["skipped"] == 0 for v in cov.values())
+        return {"query": needle, "mode": mode, "unit": "files" if group_by_file else "blocks",
+                "total": total, "total_files": total_files, "returned": len(results),
+                "offset": offset,
+                "truncated": max(0, (total_files if group_by_file else total)
+                                 - offset - len(results)),
+                "results": results, "complete": complete, "coverage": cov}
+
+    def status(self) -> dict:
+        with self._connect() as c:
+            cov = self.coverage(c, [r.name for r in self.roots])
+            skipped = {n: json.loads(s or "[]")[:50] for n, s in
+                       c.execute("SELECT name, skipped FROM roots")}
+            replaced = c.execute("SELECT COUNT(*) FROM files WHERE decode_replaced").fetchone()[0]
+            chunks = c.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+        for n, v in cov.items():
+            v["include"] = self.by_name[n].include
+            v["exclude"] = self.by_name[n].exclude
+            v["skipped_entries"] = skipped.get(n, [])
+        return {"roots": cov, "index_path": str(self.db_path),
+                "index_bytes": self.db_path.stat().st_size if self.db_path.exists() else 0,
+                "config_path": str(self.config_path), "rescan_seconds": self.rescan_seconds,
+                "blocks": chunks, "files_decode_replaced": replaced,
+                "max_block_lines": MAX_BLOCK_LINES, "modes": list(MODES)}
