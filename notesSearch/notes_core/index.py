@@ -269,13 +269,50 @@ def locate(text: str, start_line: int, terms: list[str]) -> tuple[int, bool]:
     return start_line, False
 
 
-def excerpt(text: str, needle: str, width: int = 90) -> str:
-    i = text.casefold().find(needle.casefold())
+# ---- substring mode: whitespace-normalised, within one paragraph.
+# Measured 2026-12-03 by zeroparadox-7c (round 5), re-derived here: substring compared the raw
+# block, so "word-boundary `git` or `gh` and denies" missed CLAUDE.md, where a hard wrap puts
+# "\n         " between "or" and "`gh`". It answered total 0, complete true, a clean scope
+# block. Words mode found it, because its tokenizer never sees whitespace at all. Now any run
+# of whitespace, line breaks included, is one space on BOTH sides of the comparison.
+_WS = re.compile(r"\s+")
+
+
+def flat_needle(query: str) -> str:
+    return _WS.sub(" ", query).strip().casefold()
+
+
+def flat_block(text: str) -> tuple[str, list[int]]:
+    """The block as one casefolded line, each physical line's whitespace collapsed and joined
+    by one space, plus the offset at which each physical line starts in that string. Blocks
+    have no blank lines (see `blocks`), so every line contributes a non-empty piece."""
+    pieces, starts, pos = [], [], 0
+    for line in text.split("\n"):
+        piece = _WS.sub(" ", line).strip().casefold()
+        starts.append(pos)
+        pieces.append(piece)
+        pos += len(piece) + 1
+    return " ".join(pieces), starts
+
+
+def locate_substring(text: str, start_line: int, needle: str) -> tuple[int, bool]:
+    flat, starts = flat_block(text)
+    i = flat.find(flat_needle(needle))
     if i < 0:
-        return text[: 2 * width].replace("\n", " ")
-    a, b = max(0, i - width), min(len(text), i + len(needle) + width)
-    return (("…" if a else "") + text[a:i] + "[" + text[i:i + len(needle)] + "]"
-            + text[i + len(needle):b] + ("…" if b < len(text) else "")).replace("\n", " ")
+        return start_line, False
+    line = max(k for k, s in enumerate(starts) if s <= i)
+    return start_line + line, True
+
+
+def excerpt(text: str, needle: str, width: int = 90) -> str:
+    disp = " ".join(_WS.sub(" ", l).strip() for l in text.split("\n"))
+    fold, n = disp.casefold(), flat_needle(needle)
+    i = fold.find(n)
+    if i < 0 or len(fold) != len(disp):         # casefold changed a length: no safe brackets
+        return disp[: 2 * width]
+    a, b = max(0, i - width), min(len(disp), i + len(n) + width)
+    return (("…" if a else "") + disp[a:i] + "[" + disp[i:i + len(n)] + "]"
+            + disp[i + len(n):b] + ("…" if b < len(disp) else ""))
 
 
 # ---------------------------------------------------------------------------- store
@@ -550,7 +587,7 @@ class Store:
         return list(roots)
 
     def _searched(self, names: list[str], cov: dict, path_glob: Optional[str],
-                  rows: list[tuple[str, str, str]]) -> dict:
+                  rows: list[tuple]) -> dict:
         """WHAT WAS SEARCHED, WHEN: on every answer, so a "not located" can quote its scope.
 
         Tim, 2026-12-03, after the ZeroParadox session pointed out that every one of its own
@@ -576,10 +613,20 @@ class Store:
         if declared:
             stmt += " Declared out of scope (config prose, not checked here): %s." \
                     % "; ".join(declared)
+        # Searched, but not faithfully: bytes that are not UTF-8 were replaced with U+FFFD, so
+        # a literal there can fail to match. Measured 2026-12-03 by zeroparadox-7c: status()
+        # said 11 such files while every searched block read clean.
+        replaced = sorted("%s/%s" % (r[0], r[1]) for r in rows if r[3])
+        if replaced:
+            stmt += (" %d of the searched files are not valid UTF-8 and were indexed with "
+                     "replacement characters, so a match in their undecodable bytes can be "
+                     "missed: %s%s." % (len(replaced), "; ".join(replaced[:20]),
+                                        "; …" if len(replaced) > 20 else ""))
         return {"statement": stmt, "files_searched": len(rows), "roots": list(names),
-                "path_glob": path_glob,
+                "path_glob": path_glob, "decode_replaced": len(replaced),
+                "decode_replaced_paths": replaced[:200],
                 "scope_digest": scope_digest([self.by_name[n] for n in names], path_glob),
-                "content_digest": content_digest(rows)}
+                "content_digest": content_digest(r[:3] for r in rows)}
 
     def search(self, query: str, mode: str = "words", roots: Optional[list[str]] = None,
                path_glob: Optional[str] = None, limit: int = 20, offset: int = 0,
@@ -638,7 +685,8 @@ class Store:
                         "that the file type is in the root's `include` (status() lists it).",
                         "usage")
             scope_rows = c.execute(
-                "SELECT f.root, f.relpath, f.sha256 FROM files f WHERE " + " AND ".join(where),
+                "SELECT f.root, f.relpath, f.sha256, f.decode_replaced FROM files f WHERE "
+                + " AND ".join(where),
                 args).fetchall()
             needle = query.strip()
             if mode != "substring":
@@ -653,8 +701,8 @@ class Store:
                         "every term in a words/stem query has a letter or digit; search symbols "
                         "such as ⊥ or → with mode='substring'", "usage")
             if mode == "substring":
-                folded = needle.casefold()
-                c.create_function("hit", 1, lambda t: 1 if folded in t.casefold() else 0,
+                folded = flat_needle(needle)
+                c.create_function("hit", 1, lambda t: 1 if folded in flat_block(t)[0] else 0,
                                   deterministic=True)
                 src = "chunks c JOIN files f ON f.id = c.file_id"
                 where.insert(0, "hit(c.text)")
@@ -702,7 +750,8 @@ class Store:
             if group_by_file:
                 item.update(blocks=row[2], first_line=row[3])
             else:
-                line, located = locate(row[4], row[2], terms)
+                line, located = (locate_substring(row[4], row[2], needle) if mode == "substring"
+                                 else locate(row[4], row[2], terms))
                 item.update(line=line, line_located=located, block=[row[2], row[3]],
                             snippet=excerpt(row[4], needle) if mode == "substring"
                             else row[5].replace("\n", " "))
@@ -726,7 +775,7 @@ class Store:
                        c.execute("SELECT name, skipped FROM roots")}
             replaced = c.execute("SELECT COUNT(*) FROM files WHERE decode_replaced").fetchone()[0]
             chunks = c.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
-            rows = c.execute("SELECT root, relpath, sha256 FROM files").fetchall()
+            rows = c.execute("SELECT root, relpath, sha256, decode_replaced FROM files").fetchall()
         for n, v in cov.items():
             v["skipped_entries"] = skipped.get(n, [])
         return {"roots": cov, "searched": self._searched(names, cov, None, rows),

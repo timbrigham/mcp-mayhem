@@ -448,3 +448,47 @@ def test_status_states_the_whole_index_scope(env):
     st = store.status()
     assert st["searched"]["files_searched"] == 5
     assert st["searched"]["scope_digest"] == store.search("poles")["searched"]["scope_digest"]
+
+
+# ---------------------------------------------------------------- substring across wraps
+
+def test_substring_matches_across_a_hard_line_wrap(env):
+    """zeroparadox-7c round 5: a phrase wrapped onto the next line, with indentation, returned
+    total 0 / complete true in substring mode."""
+    store, notes, *_ = env
+    _write(notes / "wrap.md", "intro line\nword-boundary `git` or\n         `gh` and denies it\n")
+    out = store.search("word-boundary `git` or `gh` and denies", mode="substring")
+    assert out["total"] == 1
+    r = out["results"][0]
+    assert r["path"] == "wrap.md" and r["line"] == 2 and r["line_located"] is True
+    assert "[word-boundary `git` or `gh` and denies]" in r["snippet"]
+    # tabs, runs of spaces and CRLF all collapse the same way, in the query too
+    assert store.search("word-boundary   `git`\tor `gh`", mode="substring")["total"] == 1
+
+
+def test_substring_still_does_not_cross_a_paragraph(env):
+    store, notes, *_ = env
+    _write(notes / "paras.md", "end of one\n\nstart of two\n")
+    assert store.search("one start", mode="substring")["total"] == 0
+    assert store.search("one\nstart", mode="substring")["total"] == 0
+
+
+def test_substring_line_is_where_the_match_starts(env):
+    store, notes, *_ = env
+    _write(notes / "deep.md", "alpha\nbeta\ngamma delta\nepsilon\n")
+    r = store.search("delta epsilon", mode="substring")["results"][0]
+    assert r["line"] == 3 and r["block"] == [1, 4]
+
+
+# ---------------------------------------------------------------- non-UTF-8 in the scope
+
+def test_searched_block_names_files_indexed_with_replacements(env):
+    store, notes, *_ = env
+    (notes / "bad.md").write_bytes(b"\xff\xfe broken bytes four poles\n")
+    s = store.search("poles")["searched"]
+    assert s["decode_replaced"] == 1 and s["decode_replaced_paths"] == ["notes/bad.md"]
+    assert "1 of the searched files are not valid UTF-8" in s["statement"]
+    assert "notes/bad.md" in s["statement"]
+    clean = store.search("poles", roots=["memory"])["searched"]
+    assert clean["decode_replaced"] == 0 and "UTF-8" not in clean["statement"]
+    assert store.search("poles", path_glob="a.md")["searched"]["decode_replaced"] == 0
