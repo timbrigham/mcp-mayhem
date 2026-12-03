@@ -386,6 +386,7 @@ def test_every_answer_states_what_was_searched(env):
         assert v["verified_at"] in s["statement"]
         assert str(v["include"]) in s["statement"]
     assert "Searched 5 files" in s["statement"] and "Not searched" in s["statement"]
+    assert "(4 files indexed in this root" in s["statement"]   # root total, named as such
 
 
 def test_a_glob_narrows_the_stated_scope(env):

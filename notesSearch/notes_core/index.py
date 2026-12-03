@@ -564,7 +564,8 @@ class Store:
         parts = []
         for n in names:
             v = cov[n]
-            parts.append("%s = %s, include %s, exclude %s: %d files, content hashed %s"
+            parts.append("%s = %s, include %s, exclude %s (%d files indexed in this root, content "
+                         "hashed %s)"
                          % (n, v["path"], v["include"], v["exclude"] or "none", v["files"],
                             v["verified_at"] or "NEVER"))
         declared = ["%s: %s" % (n, d) for n in names for d in cov[n]["declared_out_of_scope"]]
