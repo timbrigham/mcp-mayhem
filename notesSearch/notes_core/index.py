@@ -22,6 +22,7 @@ THREE PROPERTIES ARE THE WHOLE POINT, and each is enforced in code rather than i
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -39,7 +40,19 @@ from typing import Iterable, Optional
 MAX_BLOCK_LINES = 40
 DEFAULT_RESCAN_SECONDS = 60
 MODES = ("words", "stem", "substring")
-SCHEMA_VERSION = 1
+# 2 (2026-12-03): files are identified by CONTENT, `sha256`, not by (mtime, size). An index
+# built under 1 has no hashes, so it is dropped and rebuilt rather than trusted.
+SCHEMA_VERSION = 2
+
+
+def content_sha256(data: bytes) -> str:
+    """SHA-256 of the exact bytes on disk that were indexed. It claims nothing else.
+
+    ⛔ NOT a git blob id, deliberately. A git-format hash was drafted first, and Tim asked on
+    2026-12-03 what it does "for uncommitted content": nothing a plain hash does not. These notes
+    are mostly uncommitted, and a field NAMED as a git object invites the reading "these bytes are
+    in git", which nothing checked: a true value read against the wrong object."""
+    return hashlib.sha256(data).hexdigest()
 
 
 class NotesError(Exception):
@@ -238,11 +251,13 @@ CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS roots(
     name TEXT PRIMARY KEY, path TEXT NOT NULL, state TEXT NOT NULL,
     scan_started TEXT, scan_completed TEXT, scan_completed_epoch REAL,
+    verified_at TEXT, verified_epoch REAL,
     files INTEGER DEFAULT 0, skipped TEXT DEFAULT '[]', last_error TEXT);
 CREATE TABLE IF NOT EXISTS files(
     id INTEGER PRIMARY KEY, root TEXT NOT NULL, relpath TEXT NOT NULL,
-    mtime_ns INTEGER NOT NULL, size INTEGER NOT NULL, lines INTEGER NOT NULL,
-    decode_replaced INTEGER NOT NULL, indexed_at TEXT NOT NULL, UNIQUE(root, relpath));
+    mtime_ns INTEGER NOT NULL, size INTEGER NOT NULL, sha256 TEXT NOT NULL,
+    lines INTEGER NOT NULL, decode_replaced INTEGER NOT NULL, indexed_at TEXT NOT NULL,
+    UNIQUE(root, relpath));
 CREATE TABLE IF NOT EXISTS chunks(
     id INTEGER PRIMARY KEY, file_id INTEGER NOT NULL, start_line INTEGER NOT NULL,
     end_line INTEGER NOT NULL, text TEXT NOT NULL);
@@ -279,6 +294,13 @@ class Store:
         self._scan_lock = threading.Lock()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as c:
+            have = c.execute("SELECT name FROM sqlite_master WHERE name='meta'").fetchone()
+            ver = have and c.execute("SELECT value FROM meta WHERE key='schema'").fetchone()
+            if have and (not ver or ver[0] != str(SCHEMA_VERSION)):
+                # An index from another schema is rebuilt, never migrated in place: its rows
+                # carry no content hash, so nothing in it can claim to describe current bytes.
+                for t in ("fts_words", "fts_stem", "chunks", "files", "roots", "meta"):
+                    c.execute("DROP TABLE IF EXISTS %s" % t)
             c.executescript(_SCHEMA)
             c.execute("INSERT OR IGNORE INTO meta VALUES('schema', ?)", (str(SCHEMA_VERSION),))
             # A root whose configured path changed is a DIFFERENT object under the same name:
@@ -345,7 +367,18 @@ class Store:
                     skipped.append({"path": rel, "error": str(exc)})
         return seen, skipped
 
-    def _scan_root(self, c: sqlite3.Connection, root: Root) -> dict:
+    def _scan_root(self, c: sqlite3.Connection, root: Root, full: bool) -> dict:
+        """A file is identified by its CONTENT (`sha256`), not its timestamp. Tim, 2026-12-03:
+        "I would 100% have used a hash function to identify the files". The first version
+        keyed on (mtime, size), which misses an edit that keeps both (a restore, a
+        timestamp-preserving copy, two writes in one clock tick) and then reports the old text
+        as complete. Measured that day over 8,852 files / 88.7 MB: stat walk 0.4 s, read+hash
+        0.57 s warm and 15.4 s cold.
+
+        So: `full` reads and hashes EVERY file (background pass, reindex(), first build) and is
+        the ground truth. A quick scan (search's `fresh`) uses (mtime, size) only as a FILTER
+        for what to hash, so a moved timestamp with unchanged content is not re-indexed. A
+        root's `verified_at` is the last pass that hashed every file, and staleness keys to it."""
         started = _now()
         c.execute("UPDATE roots SET scan_started=? WHERE name=?", (started, root.name))
         if not root.path.is_dir():
@@ -354,16 +387,19 @@ class Store:
                       ("path is not a directory: %s" % root.path, root.name))
             return {"root": root.name, "state": "missing"}
         seen, skipped = self._walk(root)
-        have = {rel: (fid, m, s) for fid, rel, m, s in c.execute(
-            "SELECT id, relpath, mtime_ns, size FROM files WHERE root=?", (root.name,))}
+        have = {rel: (fid, m, s, b) for fid, rel, m, s, b in c.execute(
+            "SELECT id, relpath, mtime_ns, size, sha256 FROM files WHERE root=?",
+            (root.name,))}
         removed = [have[r][0] for r in have.keys() - seen.keys()]
         for fid in removed:
             self._delete_file(c, fid)
-        changed = 0
+        changed = hashed = touched = stat_blind = trusted = 0
         stamp = _now()
         for rel, (mtime, size) in seen.items():
             old = have.get(rel)
-            if old and old[1] == mtime and old[2] == size:
+            stat_same = bool(old) and old[1] == mtime and old[2] == size
+            if stat_same and not full:
+                trusted += 1                          # not hashed: verified_at will say so
                 continue
             try:
                 with open(root.path / rel, "rb") as fh:     # the ONLY access to a source file
@@ -372,13 +408,24 @@ class Store:
                 # The old rows (if any) stay, and the skip is reported: `complete` goes false.
                 skipped.append({"path": rel, "error": str(exc)})
                 continue
+            hashed += 1
+            digest = content_sha256(data)
+            if old and old[3] == digest:
+                if not stat_same:                      # timestamp moved, content did not
+                    c.execute("UPDATE files SET mtime_ns=?, size=? WHERE id=?",
+                              (mtime, size, old[0]))
+                    touched += 1
+                continue
+            if stat_same:
+                stat_blind += 1                        # the case (mtime, size) cannot see
             text, replaced = decode(data)
             if old:
                 self._delete_file(c, old[0])
             cur = c.execute(
-                "INSERT INTO files(root, relpath, mtime_ns, size, lines, decode_replaced, "
-                "indexed_at) VALUES(?,?,?,?,?,?,?)",
-                (root.name, rel, mtime, size, len(text.splitlines()), int(replaced), stamp))
+                "INSERT INTO files(root, relpath, mtime_ns, size, sha256, lines, "
+                "decode_replaced, indexed_at) VALUES(?,?,?,?,?,?,?,?)",
+                (root.name, rel, mtime, size, digest, len(text.splitlines()), int(replaced),
+                 stamp))
             fid = cur.lastrowid
             for a, b, t in blocks(text):
                 cid = c.execute("INSERT INTO chunks(file_id, start_line, end_line, text) "
@@ -387,15 +434,25 @@ class Store:
                     c.execute("INSERT INTO %s(rowid, text) VALUES(?,?)" % tbl, (cid, t))
             changed += 1
         files = c.execute("SELECT COUNT(*) FROM files WHERE root=?", (root.name,)).fetchone()[0]
+        now, epoch = _now(), time.time()
         c.execute("UPDATE roots SET state='indexed', scan_completed=?, scan_completed_epoch=?, "
                   "files=?, skipped=?, last_error=NULL WHERE name=?",
-                  (_now(), time.time(), files, json.dumps(skipped), root.name))
-        return {"root": root.name, "state": "indexed", "files": files, "changed": changed,
-                "removed": len(removed), "skipped": len(skipped)}
+                  (now, epoch, files, json.dumps(skipped), root.name))
+        # Verified = every file seen was HASHED this pass. A quick scan that trusted no stat
+        # (a first build, or everything changed) earns it too; one that trusted any does not.
+        verified = trusted == 0
+        if verified:
+            c.execute("UPDATE roots SET verified_at=?, verified_epoch=? WHERE name=?",
+                      (now, epoch, root.name))
+        return {"root": root.name, "state": "indexed", "full": full, "verified": verified,
+                "files": files, "hashed": hashed, "changed": changed, "touched": touched,
+                "stat_blind": stat_blind, "removed": len(removed), "skipped": len(skipped)}
 
-    def scan(self, names: Optional[Iterable[str]] = None, wait: float = 600) -> list[dict]:
-        """Incremental: only files whose (mtime, size) moved are re-read. One transaction per
-        root, so a reader sees a root either before or after a scan, never half of one."""
+    def scan(self, names: Optional[Iterable[str]] = None, wait: float = 600,
+             full: bool = True) -> list[dict]:
+        """`full` (default) hashes every file; `full=False` hashes only files whose (mtime,
+        size) moved. One transaction per root, so a reader sees a root either before or after a
+        scan, never half of one."""
         targets = [self.by_name[n] for n in names] if names else self.roots
         if not self._scan_lock.acquire(timeout=wait):
             raise NotesError("another scan is still running (first build of a large root)",
@@ -406,7 +463,7 @@ class Store:
             with self._connect() as c:
                 for r in targets:
                     try:
-                        out.append(self._scan_root(c, r))
+                        out.append(self._scan_root(c, r, full))
                         c.commit()
                     except Exception as exc:          # one bad root must not hide the others
                         c.rollback()
@@ -421,7 +478,7 @@ class Store:
     def run_background(self, stop: threading.Event) -> None:
         while not stop.is_set():
             try:
-                self.scan(wait=0)
+                self.scan(wait=0, full=True)
             except NotesError:
                 pass                                   # a query-triggered scan holds the lock
             stop.wait(self.rescan_seconds)
@@ -432,12 +489,14 @@ class Store:
         stale_after = max(3 * self.rescan_seconds, 300)
         out = {}
         for n in names:
-            state, completed, epoch, files, skipped, err = c.execute(
-                "SELECT state, scan_completed, scan_completed_epoch, files, skipped, last_error "
-                "FROM roots WHERE name=?", (n,)).fetchone()
-            if state == "indexed" and epoch and time.time() - epoch > stale_after:
+            state, completed, verified, vepoch, files, skipped, err = c.execute(
+                "SELECT state, scan_completed, verified_at, verified_epoch, files, skipped, "
+                "last_error FROM roots WHERE name=?", (n,)).fetchone()
+            # Stale keys to the last HASH pass, not the last scan: a quick scan trusts
+            # timestamps, so it cannot vouch for content.
+            if state == "indexed" and (not vepoch or time.time() - vepoch > stale_after):
                 state = "stale"
-            out[n] = {"state": state, "as_of": completed, "files": files,
+            out[n] = {"state": state, "as_of": completed, "verified_at": verified, "files": files,
                       "skipped": len(json.loads(skipped or "[]")), "path": str(self.by_name[n].path)}
             if err:
                 out[n]["error"] = err
@@ -466,7 +525,9 @@ class Store:
                              "0 <= limit <= 1000 and offset >= 0", "usage")
         names = self._resolve_roots(roots)
         if fresh:
-            self.scan(names, wait=20)
+            # Quick: hashes what moved. A cold full pass over ~115 MB can take ~20 s, so the
+            # wait covers one background pass finishing rather than refusing behind it.
+            self.scan(names, wait=60, full=False)
         with self._connect() as c:
             cov = self.coverage(c, names)
             bad = {n: v["state"] for n, v in cov.items() if v["state"] in
@@ -538,13 +599,14 @@ class Store:
                     qargs + args).fetchone()
                 if group_by_file:
                     rows = c.execute(
-                        "SELECT f.root, f.relpath, COUNT(*), MIN(c.start_line) FROM " + src
+                        "SELECT f.root, f.relpath, COUNT(*), MIN(c.start_line), f.sha256 FROM "
+                        + src
                         + sql_where + " GROUP BY f.id ORDER BY COUNT(*) DESC, f.relpath "
                         "LIMIT ? OFFSET ?", qargs + args + [limit, offset]).fetchall()
                 else:
                     rows = c.execute(
                         "SELECT f.root, f.relpath, c.start_line, c.end_line, c.text, " + snip
-                        + " FROM " + src + sql_where + " ORDER BY " + rank + " LIMIT ? OFFSET ?",
+                        + ", f.sha256 FROM " + src + sql_where + " ORDER BY " + rank + " LIMIT ? OFFSET ?",
                         qargs + args + [limit, offset]).fetchall()
             except sqlite3.OperationalError as exc:
                 raise NotesError(
@@ -559,7 +621,8 @@ class Store:
         for row in rows:
             root, rel = row[0], row[1]
             item = {"root": root, "path": rel,
-                    "abs_path": str(self.by_name[root].path / rel)}
+                    "abs_path": str(self.by_name[root].path / rel),
+                    "sha256": row[-1]}
             if group_by_file:
                 item.update(blocks=row[2], first_line=row[3])
             else:

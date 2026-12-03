@@ -22,12 +22,29 @@ on the folder. Over the same 8,860 files this answers in about a quarter of a se
 
 - `search(query, mode, roots, path_glob, limit, offset, group_by_file, fresh)`
 - `status()`: per-root state (`indexed`, `stale`, `never_indexed`, `missing`, `error`), last scan
-  time (UTC), file counts, skipped files with reasons.
-- `reindex(roots)`: rescan now. Incremental, by size and mtime.
+  and last full hash pass (`verified_at`, UTC), file counts, skipped files with reasons.
+- `reindex(roots)`: rescan now, hashing every file.
 
-`search` rescans its roots before answering by default (`fresh`), about 0.2 s when nothing
-changed, so a note saved a moment ago is found. A background rescan also runs every
-`rescan_seconds`.
+## Freshness: files are identified by content
+
+Each indexed file carries the SHA-256 of the exact bytes that were indexed, returned on every
+result. Only a changed hash re-indexes a file.
+
+- **Background pass, every `rescan_seconds` (60):** hashes every file. This is the ground
+  truth; `verified_at` records it, and a root reads `stale` when it is more than
+  `max(3 × rescan_seconds, 300)` seconds old.
+- **Each search (`fresh`, default):** hashes only files whose size or timestamp moved, so a note
+  saved a moment ago is found without re-reading everything. A timestamp change with unchanged
+  content is recorded and not re-indexed.
+- **The one gap, and its bound:** an edit that keeps both size and timestamp (a restore, a
+  timestamp-preserving copy) is invisible to the per-search check until the next background
+  pass, at most one `rescan_seconds` later. `reindex()` closes it immediately.
+
+Measured 2026-12-03 over 8,852 files (88.7 MB): stat walk 0.4 s; read and hash 0.57 s with the
+files in the OS cache, 15.4 s cold.
+
+It is a plain SHA-256, deliberately not a git blob id: most notes are uncommitted, and a field
+named as a git object would read as "these bytes are in git", which nothing checks.
 
 ## Query syntax
 

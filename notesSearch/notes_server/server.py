@@ -76,11 +76,16 @@ roots=[...] and path_glob ('notes/tim_rulings_*.md', '**/future-research/**').
 
 HONEST COUNTS: `total` is exact and independent of `limit`; `truncated` counts what was not
 returned. `complete: false` means a root is stale or skipped files: read `coverage`. A root
-that was never indexed or is missing is a REFUSAL, never an empty list. By default a search
-rescans its roots first (fresh=true, under a second when nothing changed).
+that was never indexed or is missing is a REFUSAL, never an empty list.
+
+FRESHNESS: files are identified by content (SHA-256 of the bytes on disk). A background pass
+hashes every file every rescan; `verified_at` per root is the last such pass, and a root goes
+`stale` when that is old. By default a search first hashes any file whose size or timestamp
+moved (fresh=true), so a note saved a moment ago is found. reindex() hashes everything now.
 
 Phrase and NEAR match within one paragraph (a block of non-blank lines, at most 40).
-Results give file path and line number; open the file to read the surrounding context.""",
+Results give file path, line number and the file's sha256; open the file to read the
+surrounding context.""",
     host=HOST,
     port=int(os.environ.get("NOTESSEARCH_PORT", "8016")),
 )
@@ -147,11 +152,14 @@ async def search(query: str, mode: str = "words", roots: Optional[list[str]] = N
     `truncated` = results not returned. `group_by_file` returns one row per file with its
     paragraph count, ordered by count. `limit=0` returns counts only.
 
-    Each result: root, path, abs_path, line (where a query term appears; `line_located` false
-    means only the paragraph's first line is known), block [first, last], snippet.
+    Each result: root, path, abs_path, sha256 (of the file bytes that were indexed), line (where
+    a query term appears; `line_located` false means only the paragraph's first line is known),
+    block [first, last], snippet.
 
     `complete` false = a root is stale or files were skipped; see `coverage`. `fresh` (default)
-    rescans the requested roots first, so files saved a moment ago are included."""
+    first hashes every file whose size or timestamp moved, so files saved a moment ago are
+    included. An edit that keeps both size and timestamp is caught by the next full hash pass
+    (`coverage[root].verified_at`), or now by reindex()."""
     return await _guard("search", query, mode=mode, roots=roots, path_glob=path_glob,
                         limit=limit, offset=offset, group_by_file=group_by_file, fresh=fresh)
 
@@ -159,16 +167,18 @@ async def search(query: str, mode: str = "words", roots: Optional[list[str]] = N
 @mcp.tool(title='Index status', annotations=ToolAnnotations(title='Index status', **_READ))
 async def status() -> StatusResult:
     """Every configured root: state (indexed, stale, never_indexed, missing, error), as_of (last
-    completed scan, UTC), file count, skipped files with reasons, include/exclude globs. Also the
-    index path and size, and how many files were not valid UTF-8 (indexed with replacements)."""
+    completed scan, UTC), verified_at (last pass that hashed every file, UTC; `stale` keys to
+    this), file count, skipped files with reasons, include/exclude globs. Also the index path and
+    size, and how many files were not valid UTF-8 (indexed with replacements)."""
     return await _guard("status")
 
 
 @mcp.tool(title='Rescan now', annotations=ToolAnnotations(title='Rescan now', **_READ))
 async def reindex(roots: Optional[list[str]] = None) -> ReindexResult:
-    """Rescan roots now (all by default). Incremental: only files whose size or modification
-    time changed are re-read. Reports per root: files, changed, removed, skipped. search()
-    already does this for its own roots unless fresh=false."""
+    """Rescan roots now (all by default), HASHING EVERY FILE, so an edit that kept the size and
+    timestamp is caught. Only files whose SHA-256 changed are re-indexed. Reports per root:
+    files, hashed, changed, touched (timestamp moved, content did not), stat_blind (content
+    changed with size and timestamp unchanged), removed, skipped, verified."""
     try:
         s = store()
         names = s._resolve_roots(roots)

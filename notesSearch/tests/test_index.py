@@ -293,3 +293,80 @@ def test_a_words_query_with_a_symbol_only_term_refuses(env):
     assert store.search('"x ⊥ y"')["total"] == 1                    # phrase keeps x y
     assert store.search("ε₀")["total"] == 1 and store.search("ℤ")["total"] == 1
     assert store.search("⊥", mode="substring")["total"] == 1
+
+
+# ---------------------------------------------------------------- content identity (sha256)
+
+def _same_stat_rewrite(p: Path, new: bytes) -> None:
+    """New content, SAME size and SAME mtime: the edit (mtime, size) cannot see."""
+    st = p.stat()
+    assert len(new) == st.st_size
+    p.write_bytes(new)
+    os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
+    assert p.stat().st_mtime_ns == st.st_mtime_ns and p.stat().st_size == st.st_size
+
+
+def test_a_stat_preserving_edit_is_caught_by_the_hash_pass(env):
+    store, notes, *_ = env
+    store.scan()
+    p = notes / "sub" / "other.md"
+    body = p.read_bytes()
+    _same_stat_rewrite(p, body.replace(b"invariant", b"walrusbox"))
+    quick = {s["root"]: s for s in store.scan(["notes"], full=False)}["notes"]
+    assert quick["hashed"] == 0 and quick["verified"] is False      # trusted the stat
+    assert store.search("walrusbox", fresh=False)["total"] == 0      # the known blind spot
+    full = {s["root"]: s for s in store.scan(["notes"])}["notes"]
+    assert full["stat_blind"] == 1 and full["changed"] == 1 and full["verified"] is True
+    assert store.search("walrusbox", fresh=False)["total"] == 1
+    assert store.search("invariant", fresh=False)["total"] == 0
+
+
+def test_a_touch_is_not_reindexed(env):
+    store, notes, *_ = env
+    store.scan()
+    p = notes / "a.md"
+    st = p.stat()
+    os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+    s = {x["root"]: x for x in store.scan(["notes"], full=False)}["notes"]
+    assert s["touched"] == 1 and s["changed"] == 0 and s["hashed"] == 1
+    s = {x["root"]: x for x in store.scan(["notes"], full=False)}["notes"]
+    assert s["hashed"] == 0                                           # new stat was recorded
+
+
+def test_results_carry_the_sha256_of_the_indexed_bytes(env):
+    import hashlib
+    store, notes, *_ = env
+    r = store.search('"four poles"', roots=["notes"], path_glob="a.md")["results"][0]
+    assert r["sha256"] == hashlib.sha256((notes / "a.md").read_bytes()).hexdigest()
+    g = store.search("poles", group_by_file=True, roots=["notes"], path_glob="a.md")
+    assert g["results"][0]["sha256"] == r["sha256"]
+
+
+def test_stale_keys_to_the_last_hash_pass_not_the_last_scan(env, monkeypatch):
+    store, *_ = env
+    store.scan()                                                      # verified now
+    real = time.time
+    monkeypatch.setattr(time, "time", lambda: real() + 10_000)
+    out = store.search("poles")                                       # quick scan, trusts stat
+    assert out["coverage"]["notes"]["state"] == "stale" and out["complete"] is False
+    store.scan(["notes"])                                             # full pass, at the fake now
+    out = store.search("poles", roots=["notes"])
+    assert out["coverage"]["notes"]["state"] == "indexed" and out["complete"] is True
+
+
+def test_a_first_build_by_a_quick_scan_counts_as_verified(env):
+    store, *_ = env
+    s = {x["root"]: x for x in store.scan(full=False)}
+    assert s["notes"]["verified"] is True and s["notes"]["hashed"] == s["notes"]["files"]
+
+
+def test_an_index_from_the_old_schema_is_rebuilt_not_trusted(env):
+    import sqlite3
+    store, *_ = env
+    store.scan()
+    with sqlite3.connect(store.db_path) as c:
+        c.execute("UPDATE meta SET value='1' WHERE key='schema'")
+    s2 = Store(store.config_path, store.db_path)
+    with pytest.raises(NotesError) as e:
+        s2.search("poles", fresh=False)
+    assert "never_indexed" in str(e.value)
