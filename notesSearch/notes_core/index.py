@@ -28,6 +28,7 @@ import re
 import sqlite3
 import threading
 import time
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -170,6 +171,30 @@ def blocks(text: str) -> list[tuple[int, int, str]]:
 
 _FTS_WORD = re.compile(r'"([^"]*)"|([^\s()"]+)')
 _OPERATORS = {"AND", "OR", "NOT", "NEAR"}
+
+
+def _token_char(ch: str) -> bool:
+    """What FTS5's unicode61 tokenizer keeps: letters, numbers, private-use. Everything else,
+    including `_` and every math symbol, is a separator."""
+    cat = unicodedata.category(ch)
+    return cat[0] in "LN" or cat == "Co"
+
+
+def untokenizable_terms(query: str) -> list[str]:
+    """Terms of a words/stem query that tokenize to NOTHING, so they can never match. A phrase
+    counts as dead only if the whole phrase is; '"x ⊥ y"' still matches the words x y."""
+    dead = []
+    for phrase, bare in _FTS_WORD.findall(query):
+        if phrase:
+            if not any(_token_char(ch) for ch in phrase):
+                dead.append('"%s"' % phrase)
+            continue
+        w = re.sub(r"^[\w-]+:", "", bare).strip(",^*")
+        if not w or w.upper() in _OPERATORS:
+            continue
+        if not any(_token_char(ch) for ch in w):
+            dead.append(w)
+    return dead
 
 
 def query_terms(query: str, mode: str) -> list[str]:
@@ -460,9 +485,36 @@ class Store:
                               deterministic=True)
             where = ["f.root IN (%s)" % ",".join("?" * len(names))]
             args: list = list(names)
+            glob_files = None
             if glob_rx:
                 where.append("pathok(f.relpath)")
+                # A glob that selects NO file cannot say "not found": it never looked. Measured
+                # 2026-12-03 by zeroparadox-7c: "notes/tim_ruling_*.md" (the files are
+                # tim_rulings_*) returned total 0, complete true, the same as a true miss.
+                glob_files = c.execute(
+                    "SELECT COUNT(*) FROM files f WHERE " + " AND ".join(where),
+                    args).fetchone()[0]
+                if glob_files == 0:
+                    raise NotesError(
+                        "path_glob %r matches no indexed file in roots %s"
+                        % (path_glob, ", ".join(names)),
+                        "path_glob selects at least one indexed file. It is matched against the "
+                        "path relative to its root, '/'-separated, case-insensitive; '*' stays "
+                        "inside one folder and '**/' crosses folders. Check the spelling, and "
+                        "that the file type is in the root's `include` (status() lists it).",
+                        "usage")
             needle = query.strip()
+            if mode != "substring":
+                dead = untokenizable_terms(needle)
+                if dead:
+                    # Measured 2026-12-03 by zeroparadox-7c: "⊥" over zp-lean gave 0 in words
+                    # mode and 1051 in substring mode. The tokenizer drops a term with no letter
+                    # or digit, so the query asked about nothing and answered "none".
+                    raise NotesError(
+                        "%s mode cannot match %s: it contains no letter or digit, and the word "
+                        "index drops such characters" % (mode, ", ".join(map(repr, dead))),
+                        "every term in a words/stem query has a letter or digit; search symbols "
+                        "such as ⊥ or → with mode='substring'", "usage")
             if mode == "substring":
                 folded = needle.casefold()
                 c.create_function("hit", 1, lambda t: 1 if folded in t.casefold() else 0,
@@ -518,6 +570,7 @@ class Store:
             results.append(item)
         complete = all(v["state"] == "indexed" and v["skipped"] == 0 for v in cov.values())
         return {"query": needle, "mode": mode, "unit": "files" if group_by_file else "blocks",
+                "glob_files": glob_files,
                 "total": total, "total_files": total_files, "returned": len(results),
                 "offset": offset,
                 "truncated": max(0, (total_files if group_by_file else total)

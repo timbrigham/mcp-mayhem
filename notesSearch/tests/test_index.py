@@ -117,7 +117,8 @@ def test_path_glob_and_roots_filters(env):
     store, *_ = env
     out = store.search("ε₀", path_glob="**/tim_rulings_*.md")
     assert out["total"] == 1
-    assert store.search("ε₀", path_glob="tim_rulings_*.md")["total"] == 0  # * stays in folder
+    with pytest.raises(NotesError):                     # * stays in folder: selects no file
+        store.search("ε₀", path_glob="tim_rulings_*.md")
     assert store.search('"four poles"', roots=["memory"])["total"] == 1
     with pytest.raises(NotesError) as e:
         store.search("x", roots=["nope"])
@@ -258,3 +259,37 @@ def test_path_change_cannot_serve_old_text_for_a_same_named_file(env):
     store.config_path.write_text(json.dumps(cfg), encoding="utf-8")
     s2 = Store(store.config_path, store.db_path)
     assert s2.search('"four poles"', roots=["memory"])["total"] == 0
+
+
+def test_a_glob_matching_no_file_refuses_instead_of_reporting_zero(env):
+    store, *_ = env
+    with pytest.raises(NotesError) as e:
+        store.search("ruling", path_glob="**/tim_ruling_*.md")       # files are tim_rulings_*
+    assert e.value.error_type == "usage" and "matches no indexed file" in str(e.value)
+    out = store.search("nothingmatcheszz", path_glob="**/tim_rulings_*.md")
+    assert out["total"] == 0 and out["glob_files"] == 1              # a real miss: it looked
+    assert store.search("poles")["glob_files"] is None
+
+
+def test_a_glob_matching_files_only_in_an_unrequested_root_still_refuses(env):
+    store, *_ = env
+    # Index EVERY root first. Measured: without this, `fresh` scans only `notes`, m.md is not in
+    # the index at all, and the refusal fires for that reason, so a count that ignored `roots`
+    # survived mutation.
+    store.scan()
+    assert store.search("memory", roots=["memory"], path_glob="m.md")["glob_files"] == 1
+    with pytest.raises(NotesError):
+        store.search("memory", roots=["notes"], path_glob="m.md")       # m.md is in memory
+
+
+def test_a_words_query_with_a_symbol_only_term_refuses(env):
+    store, *_ = env
+    for q in ("⊥", "→ ⊥", "x AND ⊥", '"⊥"'):
+        with pytest.raises(NotesError) as e:
+            store.search(q)
+        assert e.value.error_type == "usage" and "substring" in e.value.satisfied_when, q
+    with pytest.raises(NotesError):
+        store.search("⊥", mode="stem")
+    assert store.search('"x ⊥ y"')["total"] == 1                    # phrase keeps x y
+    assert store.search("ε₀")["total"] == 1 and store.search("ℤ")["total"] == 1
+    assert store.search("⊥", mode="substring")["total"] == 1

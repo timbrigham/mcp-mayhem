@@ -20,6 +20,7 @@ class SearchResult(Result, total=False):
     unit: str
     total: int
     total_files: int
+    glob_files: int | None
     returned: int
     offset: int
     truncated: int
