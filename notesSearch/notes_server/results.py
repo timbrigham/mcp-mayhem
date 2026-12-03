@@ -27,10 +27,12 @@ class SearchResult(Result, total=False):
     results: list[dict[str, Any]]
     complete: bool
     coverage: dict[str, Any]
+    searched: dict[str, Any]
 
 
 class StatusResult(Result, total=False):
     roots: dict[str, Any]
+    searched: dict[str, Any]
     index_path: str
     index_bytes: int
     config_path: str

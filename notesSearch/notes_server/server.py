@@ -74,6 +74,10 @@ OR / NOT in capitals; a hyphenated word goes in quotes. mode='stem' adds stemmin
 mode='substring' matches a literal string (use it for symbols such as ⊥). Narrow with
 roots=[...] and path_glob ('notes/tim_rulings_*.md', '**/future-research/**').
 
+SCOPE: every answer carries `searched` (a generated statement of exactly which roots, rules,
+file count and content-hash time were searched, plus scope_digest and content_digest). Quote it
+with any "not located". status() carries the same block for the whole index.
+
 HONEST COUNTS: `total` is exact and independent of `limit`; `truncated` counts what was not
 returned. `complete: false` means a root is stale or skipped files: read `coverage`. A root
 that was never indexed or is missing is a REFUSAL, never an empty list.
@@ -155,6 +159,16 @@ async def search(query: str, mode: str = "words", roots: Optional[list[str]] = N
     Each result: root, path, abs_path, sha256 (of the file bytes that were indexed), line (where
     a query term appears; `line_located` false means only the paragraph's first line is known),
     block [first, last], snippet.
+
+    `searched` states WHAT WAS SEARCHED, WHEN, on every answer; quote it with any "not located":
+      statement       generated sentence: each root's path, include, exclude, file count and
+                      last full content hash (UTC), any path_glob, and declared exclusions
+      files_searched  files in the searched selection (after roots and path_glob)
+      scope_digest    SHA-256 of the selection RULES (roots, include, exclude, path_glob);
+                      equal = same rules. Query and mode are not in it.
+      content_digest  SHA-256 over (root, path, sha256) of every searched file; equal = the
+                      same files with the same bytes.
+    `coverage[root].declared_out_of_scope` is config PROSE, not a checked rule.
 
     `complete` false = a root is stale or files were skipped; see `coverage`. `fresh` (default)
     first hashes every file whose size or timestamp moved, so files saved a moment ago are

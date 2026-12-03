@@ -98,6 +98,15 @@ class Root:
     path: Path
     include: list[str]
     exclude: list[str] = field(default_factory=list)
+    # PROSE the config DECLARES about what it deliberately leaves out (e.g. the session
+    # transcripts). Served verbatim on every answer and labelled a declaration: `include` and
+    # `exclude` are what actually select files, and nothing here checks this list against them.
+    declared_out_of_scope: list[str] = field(default_factory=list)
+
+    def rules(self) -> dict:
+        """The file-selection rules: what `scope_digest` hashes. Paths as configured."""
+        return {"name": self.name, "path": str(self.path), "include": list(self.include),
+                "exclude": list(self.exclude)}
 
     def __post_init__(self):
         self._inc = [glob_to_regex(g) for g in self.include]
@@ -110,6 +119,30 @@ class Root:
         # ".lake/**" matches ".lake/" because `.*` matches empty, so the whole subtree is skipped
         # without being walked. Measured: the ZeroParadox .lake holds the vendored Mathlib.
         return any(r.match(rel_dir + "/") for r in self._exc)
+
+
+def scope_digest(roots: list[Root], path_glob: Optional[str]) -> str:
+    """SHA-256 over the RULES that select the searched files: each root's name, path, include
+    and exclude, plus any path_glob. Equal digests = the same selection rules. The query and mode
+    are deliberately not in it: they decide what MATCHES, not what was SEARCHED.
+
+    The pattern is verdictLedger's `registry_rule_digest` / `registry_scope_digest` pair: a value
+    two answers can be compared on, so "did the scope move between these" is a lookup, not a
+    re-reading of two config dumps."""
+    obj = {"roots": sorted((r.rules() for r in roots), key=lambda d: d["name"]),
+           "path_glob": path_glob}
+    return hashlib.sha256(json.dumps(obj, sort_keys=True, ensure_ascii=False)
+                          .encode("utf-8")).hexdigest()
+
+
+def content_digest(rows: Iterable[tuple[str, str, str]]) -> str:
+    """SHA-256 over every (root, path, sha256) in the searched selection, sorted. Equal digests =
+    the same set of files with the same bytes. It moves when a file is added, removed, renamed or
+    edited; it does not move for a timestamp-only change."""
+    h = hashlib.sha256()
+    for root, rel, digest in sorted(rows):
+        h.update(("%s\0%s\0%s\n" % (root, rel, digest)).encode("utf-8"))
+    return h.hexdigest()
 
 
 def load_config(path: Path) -> tuple[list[Root], int]:
@@ -135,7 +168,8 @@ def load_config(path: Path) -> tuple[list[Root], int]:
                              "root names are unique", "config")
         seen.add(r["name"])
         roots.append(Root(r["name"], Path(r["path"]), list(r["include"]),
-                          list(r.get("exclude") or [])))
+                          list(r.get("exclude") or []),
+                          [str(x) for x in r.get("declared_out_of_scope") or []]))
     if not roots:
         # An empty admission set is its own state, never "everything is covered".
         raise NotesError("roots config %s names no roots" % path,
@@ -496,8 +530,11 @@ class Store:
             # timestamps, so it cannot vouch for content.
             if state == "indexed" and (not vepoch or time.time() - vepoch > stale_after):
                 state = "stale"
+            r = self.by_name[n]
             out[n] = {"state": state, "as_of": completed, "verified_at": verified, "files": files,
-                      "skipped": len(json.loads(skipped or "[]")), "path": str(self.by_name[n].path)}
+                      "skipped": len(json.loads(skipped or "[]")), "path": str(r.path),
+                      "include": list(r.include), "exclude": list(r.exclude),
+                      "declared_out_of_scope": list(r.declared_out_of_scope)}
             if err:
                 out[n]["error"] = err
         return out
@@ -511,6 +548,37 @@ class Store:
                              "`roots` names only configured roots: %s"
                              % ", ".join(self.by_name), "usage")
         return list(roots)
+
+    def _searched(self, names: list[str], cov: dict, path_glob: Optional[str],
+                  rows: list[tuple[str, str, str]]) -> dict:
+        """WHAT WAS SEARCHED, WHEN: on every answer, so a "not located" can quote its scope.
+
+        Tim, 2026-12-03, after the ZeroParadox session pointed out that every one of its own
+        "not found" claims names what was searched and when: "This mCP server needs to be
+        stating ... exactly the scope of what we're including in the index." Same shape as
+        gitRobot's `passed_prices` (the answer states what it prices) and verdictLedger's
+        scope/rule digest pair (a value two answers can be compared on).
+
+        Generated from the same rows the query ran against, never hand-written, so the
+        statement cannot drift from what was actually searched."""
+        parts = []
+        for n in names:
+            v = cov[n]
+            parts.append("%s = %s, include %s, exclude %s: %d files, content hashed %s"
+                         % (n, v["path"], v["include"], v["exclude"] or "none", v["files"],
+                            v["verified_at"] or "NEVER"))
+        declared = ["%s: %s" % (n, d) for n in names for d in cov[n]["declared_out_of_scope"]]
+        stmt = "Searched %d files%s, in %s. Not searched: any file outside those include " \
+               "patterns, matching an exclude, or outside those paths." % (
+                   len(rows), " selected by path_glob %r" % path_glob if path_glob else "",
+                   "; ".join(parts))
+        if declared:
+            stmt += " Declared out of scope (config prose, not checked here): %s." \
+                    % "; ".join(declared)
+        return {"statement": stmt, "files_searched": len(rows), "roots": list(names),
+                "path_glob": path_glob,
+                "scope_digest": scope_digest([self.by_name[n] for n in names], path_glob),
+                "content_digest": content_digest(rows)}
 
     def search(self, query: str, mode: str = "words", roots: Optional[list[str]] = None,
                path_glob: Optional[str] = None, limit: int = 20, offset: int = 0,
@@ -529,6 +597,10 @@ class Store:
             # wait covers one background pass finishing rather than refusing behind it.
             self.scan(names, wait=60, full=False)
         with self._connect() as c:
+            # ONE READ SNAPSHOT for coverage, the scope rows and the query. In WAL mode a
+            # background scan can commit between statements, and the `searched` block must
+            # describe the exact rows the counts came from, not a later state.
+            c.execute("BEGIN")
             cov = self.coverage(c, names)
             bad = {n: v["state"] for n, v in cov.items() if v["state"] in
                    ("never_indexed", "missing", "error")}
@@ -564,6 +636,9 @@ class Store:
                         "inside one folder and '**/' crosses folders. Check the spelling, and "
                         "that the file type is in the root's `include` (status() lists it).",
                         "usage")
+            scope_rows = c.execute(
+                "SELECT f.root, f.relpath, f.sha256 FROM files f WHERE " + " AND ".join(where),
+                args).fetchall()
             needle = query.strip()
             if mode != "substring":
                 dead = untokenizable_terms(needle)
@@ -638,20 +713,23 @@ class Store:
                 "offset": offset,
                 "truncated": max(0, (total_files if group_by_file else total)
                                  - offset - len(results)),
-                "results": results, "complete": complete, "coverage": cov}
+                "results": results, "complete": complete, "coverage": cov,
+                "searched": self._searched(names, cov, path_glob, scope_rows)}
 
     def status(self) -> dict:
+        names = [r.name for r in self.roots]
         with self._connect() as c:
-            cov = self.coverage(c, [r.name for r in self.roots])
+            c.execute("BEGIN")
+            cov = self.coverage(c, names)
             skipped = {n: json.loads(s or "[]")[:50] for n, s in
                        c.execute("SELECT name, skipped FROM roots")}
             replaced = c.execute("SELECT COUNT(*) FROM files WHERE decode_replaced").fetchone()[0]
             chunks = c.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+            rows = c.execute("SELECT root, relpath, sha256 FROM files").fetchall()
         for n, v in cov.items():
-            v["include"] = self.by_name[n].include
-            v["exclude"] = self.by_name[n].exclude
             v["skipped_entries"] = skipped.get(n, [])
-        return {"roots": cov, "index_path": str(self.db_path),
+        return {"roots": cov, "searched": self._searched(names, cov, None, rows),
+                "index_path": str(self.db_path),
                 "index_bytes": self.db_path.stat().st_size if self.db_path.exists() else 0,
                 "config_path": str(self.config_path), "rescan_seconds": self.rescan_seconds,
                 "blocks": chunks, "files_decode_replaced": replaced,

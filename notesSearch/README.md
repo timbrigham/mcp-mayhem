@@ -25,6 +25,25 @@ on the folder. Over the same 8,860 files this answers in about a quarter of a se
   and last full hash pass (`verified_at`, UTC), file counts, skipped files with reasons.
 - `reindex(roots)`: rescan now, hashing every file.
 
+## What was searched, when
+
+Every `search` answer, and `status()`, carries a `searched` block, so a "not located" can say
+exactly what it covered:
+
+| Field | Meaning |
+|---|---|
+| `statement` | Generated sentence: each root's path, include and exclude rules, file count and last full content hash (UTC), any `path_glob`, what was not searched, and the config's declared exclusions. |
+| `files_searched` | Files in the searched selection, after `roots` and `path_glob`. |
+| `scope_digest` | SHA-256 of the selection rules (each root's name, path, include, exclude, plus `path_glob`). Equal digests mean the same rules. The query and mode are not in it. |
+| `content_digest` | SHA-256 over (root, path, sha256) of every searched file. Equal digests mean the same files with the same bytes. A timestamp-only change does not move it. |
+
+The block, the counts and the results come from one database read snapshot, so the statement
+describes the exact rows the answer was computed from.
+
+`declared_out_of_scope` (per root, in the config) is prose the config declares about what it
+deliberately leaves out. It is served verbatim and labelled as such: the `include` and
+`exclude` globs are what actually select files.
+
 ## Freshness: files are identified by content
 
 Each indexed file carries the SHA-256 of the exact bytes that were indexed, returned on every

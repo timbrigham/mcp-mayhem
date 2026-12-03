@@ -6,7 +6,8 @@
       "name": "private-notes",
       "path": "C:\\path\\to\\notes",
       "include": ["**/*.md"],
-      "exclude": [".git/**"]
+      "exclude": [".git/**"],
+      "declared_out_of_scope": ["transcripts/*.jsonl: session transcripts belong in a separate tool"]
     },
     {
       "name": "claude-memory",

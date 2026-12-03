@@ -370,3 +370,80 @@ def test_an_index_from_the_old_schema_is_rebuilt_not_trusted(env):
     with pytest.raises(NotesError) as e:
         s2.search("poles", fresh=False)
     assert "never_indexed" in str(e.value)
+
+
+# ---------------------------------------------------------------- what was searched, when
+
+def test_every_answer_states_what_was_searched(env):
+    store, notes, mem, tmp = env
+    out = store.search("nothingmatcheszz")
+    s = out["searched"]
+    assert out["total"] == 0
+    assert s["files_searched"] == sum(v["files"] for v in out["coverage"].values()) == 5
+    for name in ("notes", "memory"):
+        v = out["coverage"][name]
+        assert ("%s = %s" % (name, v["path"])) in s["statement"]
+        assert v["verified_at"] in s["statement"]
+        assert str(v["include"]) in s["statement"]
+    assert "Searched 5 files" in s["statement"] and "Not searched" in s["statement"]
+
+
+def test_a_glob_narrows_the_stated_scope(env):
+    store, *_ = env
+    s = store.search("ruling", path_glob="**/tim_rulings_*.md")
+    assert s["searched"]["files_searched"] == s["glob_files"] == 1
+    assert "selected by path_glob '**/tim_rulings_*.md'" in s["searched"]["statement"]
+
+
+def test_scope_digest_is_the_rules_not_the_query(env):
+    store, *_ = env
+    a = store.search("poles")["searched"]["scope_digest"]
+    assert store.search("ordinal", mode="stem")["searched"]["scope_digest"] == a
+    assert store.search("poles", roots=["notes"])["searched"]["scope_digest"] != a
+    assert store.search("poles", path_glob="**/*.md")["searched"]["scope_digest"] != a
+
+
+def test_scope_digest_moves_when_an_exclude_changes(env):
+    store, notes, mem, tmp = env
+    a = store.search("poles")["searched"]["scope_digest"]
+    cfg = json.loads(store.config_path.read_text(encoding="utf-8"))
+    cfg["roots"][0]["exclude"] = [".lake/**", "skip/**"]
+    store.config_path.write_text(json.dumps(cfg), encoding="utf-8")
+    s2 = Store(store.config_path, store.db_path)
+    assert s2.search("poles")["searched"]["scope_digest"] != a
+
+
+def test_content_digest_moves_with_bytes_not_with_timestamps(env):
+    store, notes, *_ = env
+    a = store.search("poles")["searched"]["content_digest"]
+    assert store.search("ordinal")["searched"]["content_digest"] == a      # query-independent
+    p = notes / "a.md"
+    st = p.stat()
+    os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+    assert store.search("poles")["searched"]["content_digest"] == a        # touch: same bytes
+    _write(notes / "added.md", "new file\n")
+    b = store.search("poles")["searched"]["content_digest"]
+    assert b != a
+    _same_stat_rewrite(notes / "added.md", b"NEW file\n")
+    store.scan(["notes"])                                                   # hash pass
+    assert store.search("poles", fresh=False)["searched"]["content_digest"] != b
+
+
+def test_declared_out_of_scope_is_served_and_labelled(env):
+    store, *_ = env
+    cfg = json.loads(store.config_path.read_text(encoding="utf-8"))
+    cfg["roots"][0]["declared_out_of_scope"] = ["transcripts/*.jsonl: a separate tool"]
+    store.config_path.write_text(json.dumps(cfg), encoding="utf-8")
+    s2 = Store(store.config_path, store.db_path)
+    out = s2.search("poles")
+    assert out["coverage"]["notes"]["declared_out_of_scope"] == ["transcripts/*.jsonl: a separate tool"]
+    assert "Declared out of scope (config prose, not checked here): notes: transcripts/*.jsonl" \
+        in out["searched"]["statement"]
+
+
+def test_status_states_the_whole_index_scope(env):
+    store, *_ = env
+    store.scan()
+    st = store.status()
+    assert st["searched"]["files_searched"] == 5
+    assert st["searched"]["scope_digest"] == store.search("poles")["searched"]["scope_digest"]
