@@ -116,6 +116,10 @@ try {
       Write-McpLog "heartbeat: all $($manifest.servers.Count) servers healthy"
     }
 
+    # Side jobs (verdictLedger's JSON mirror): their own processes, outside every server's
+    # write path. Invoke-McpSideJobs never throws, for the same reason the backup must not.
+    Invoke-McpSideJobs -Manifest $manifest -Tick $tick
+
     # ⚠ Backup LAST, and never inside the per-server try: a git failure must not be
     # mistaken for a server fault. Invoke-McpBackup is written never to throw, so the
     # poll loop -- the reason this process exists -- cannot be killed by a backup.

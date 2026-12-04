@@ -535,10 +535,10 @@ function Join-McpStreamParts {
   return [pscustomobject]@{ Source = $m.source; Bytes = $m.bytes; Sha256 = $got }
 }
 
-function Invoke-McpBackupExport {
+function Invoke-McpServerJob {
   <#
     .SYNOPSIS
-      Run one server's declared `backupExport` command and return what it exported.
+      Run one of a server's declared jobs (`backupExport`, `sideJob`) as its own process.
 
     ⭐ 2026-12-04: verdictLedger's truth moved into a SQLite database, and what the backup carries
     is its JSONL EXPORT. The export must run before every backup, with the SERVER'S OWN exe,
@@ -546,9 +546,14 @@ function Invoke-McpBackupExport {
     prints JSON with `sha256` and `dest`. The export itself refuses unless every line rebuilds to
     its stored hash (core/sqlstore.py export_jsonl), so a successful export is a verified one.
 
+    ⭐ `sideJob` (same day, Tim): the JSON mirror is "spun into a separate process" that drops
+    the files to the side. The supervisor runs it every `everyTicks` polls; it is never part of
+    any server's write path.
+
+    `backupExport` must print `sha256` and `dest`; `sideJob` need not (-NoHashRequired).
     Returns [pscustomobject]@{ Ok; Name; Dest; Sha256; Records; Error }. Never throws.
   #>
-  param([Parameter(Mandatory)]$Server)
+  param([Parameter(Mandatory)]$Server, [string]$Spec = 'backupExport', [switch]$NoHashRequired)
   $name = $Server.name
   $res = [pscustomobject]@{ Ok = $false; Name = $name; Dest = $null; Sha256 = $null
                             Records = $null; Error = $null }
@@ -566,7 +571,7 @@ function Invoke-McpBackupExport {
     }
     # ⚠ PS 5.1 Start-Process joins these with spaces and does NOT quote them: an argument
     # containing a space would split. The declared args are module flags, not paths.
-    $exportArgs = @($Server.backupExport.args | ForEach-Object { Resolve-McpToken ([string]$_) })
+    $exportArgs = @($Server.$Spec.args | ForEach-Object { Resolve-McpToken ([string]$_) })
     $proc = Start-Process -FilePath $exe -ArgumentList $exportArgs -NoNewWindow -Wait -PassThru `
       -WorkingDirectory (Resolve-McpToken ([string]$Server.start.workingDir)) `
       -RedirectStandardOutput $tmpOut -RedirectStandardError $tmpErr
@@ -575,10 +580,11 @@ function Invoke-McpBackupExport {
     if ($proc.ExitCode -ne 0) {
       $tail = ("$err $out").Trim()
       if ($tail.Length -gt 400) { $tail = $tail.Substring($tail.Length - 400) }
-      $res.Error = "$name export exited $($proc.ExitCode): $tail"
+      $res.Error = "$name $Spec exited $($proc.ExitCode): $tail"
       return $res
     }
     $j = $out.Substring($out.IndexOf('{')) | ConvertFrom-Json
+    if ($NoHashRequired) { $res.Ok = $true; $res.Records = $j.records; return $res }
     if (-not $j.sha256 -or -not $j.dest) {
       $res.Error = "$name export printed no sha256/dest"
       return $res
@@ -595,6 +601,24 @@ function Invoke-McpBackupExport {
     Remove-Item -Path $tmpOut, $tmpErr -ErrorAction SilentlyContinue
   }
   return $res
+}
+
+function Invoke-McpSideJobs {
+  <#
+    .SYNOPSIS
+      Run every server's `sideJob` that is due on this tick. Never throws; failures are logged
+      at ERROR every time they happen, because a mirror that has stopped agreeing with its
+      database is the exact event it exists to report.
+  #>
+  param([Parameter(Mandatory)]$Manifest, [Parameter(Mandatory)][int]$Tick)
+  foreach ($s in $Manifest.servers) {
+    if ($s.PSObject.Properties.Name -notcontains 'sideJob') { continue }
+    $every = 1
+    if ($s.sideJob.PSObject.Properties.Name -contains 'everyTicks') { $every = [Math]::Max(1, [int]$s.sideJob.everyTicks) }
+    if ($Tick % $every -ne 0) { continue }
+    $r = Invoke-McpServerJob -Server $s -Spec 'sideJob' -NoHashRequired
+    if (-not $r.Ok) { Write-McpLog -Level 'ERROR' -Message "sideJob: $($r.Error)" }
+  }
 }
 
 function Test-McpExportCarried {
@@ -664,7 +688,7 @@ function Invoke-McpBackup {
     if ($Manifest) {
       foreach ($s in $Manifest.servers) {
         if ($s.PSObject.Properties.Name -notcontains 'backupExport') { continue }
-        $e = Invoke-McpBackupExport -Server $s
+        $e = Invoke-McpServerJob -Server $s -Spec 'backupExport'
         if (-not $e.Ok) {
           $result.error = "export before backup failed - NOTHING committed: $($e.Error)"
           Write-McpLog -Level 'ERROR' -Message "backup: $($result.error)"
@@ -767,4 +791,4 @@ Export-ModuleMember -Function `
   Get-McpServerProcess, Test-McpHttp, Get-McpHealth, Get-McpRepairAction, Stop-McpServer, Test-McpRequiredEnv, `
   Resolve-McpExe, Start-McpServer, Repair-McpServer, `
   Test-McpStreamIntact, Split-McpLargeStream, Join-McpStreamParts, Invoke-McpBackup, Get-McpBackupAge, `
-  Invoke-McpBackupExport, Test-McpExportCarried
+  Invoke-McpServerJob, Test-McpExportCarried, Invoke-McpSideJobs

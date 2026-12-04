@@ -87,6 +87,14 @@ def cmd_db_export(args) -> int:
     return 0
 
 
+def cmd_db_mirror(args) -> int:
+    """Append-only side mirror of the database (a reference copy, never read back). --verify
+    compares every line with its rebuilt row and prints the sha256 a backup must carry."""
+    from core import sqlstore
+    _emit(sqlstore.mirror_jsonl(_db_path(args), args.dest or args.data, verify=args.verify))
+    return 0
+
+
 def cmd_db_verify(args) -> int:
     """Structural verification, read-only. Exit 1 when anything does not verify."""
     from core import sqlstore
@@ -347,6 +355,12 @@ def build_parser() -> argparse.ArgumentParser:
     dx = sub.add_parser("db-export", help="export the database to JSONL, every line verified")
     dx.add_argument("--dest", help="where to write (default: --data)")
     dx.set_defaults(func=cmd_db_export)
+    mi = sub.add_parser("db-mirror", help="append new rows to the side mirror (default: --data); "
+                        "refuses if it is no longer a prefix of the database")
+    mi.add_argument("--dest", help="the mirror file (default: --data)")
+    mi.add_argument("--verify", action="store_true",
+                    help="compare every line with its rebuilt row; print the sha256")
+    mi.set_defaults(func=cmd_db_mirror)
     sub.add_parser("db-verify", help="structural verification of the database (exit 1 on any "
                    "problem)").set_defaults(func=cmd_db_verify)
 

@@ -54,6 +54,7 @@ import hashlib
 import json
 import os
 import sqlite3
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable, Optional
 
@@ -423,6 +424,170 @@ def export_jsonl(db_path, dest) -> dict:
             tmp.unlink()
     return {"records": n, "bytes": size, "sha256": h.hexdigest(),
             "head": [n, prev_chain], "dest": str(dest)}
+
+
+# -- the side mirror -----------------------------------------------------------------------------
+#
+# ⭐⭐ Tim, 2026-12-04: "My goal here is to have the database itself being the eventual and goal..
+# the concurrent writer to the json should just be spun into a separate process and drop those
+# files concurrently to the side... That way we have a copy available for reference in a month's
+# time. If we find out there's a problem. The goal is not to make the json back into the source of
+# Truth."
+#
+# So the mirror is a REFERENCE, never an input: nothing reads it back into the ledger. It is kept
+# current by a separate short-lived process (the supervisor runs `core.cli db-mirror` every minute),
+# never by the servers' write path. Its one rule is that it only ever GROWS: bytes already in it are
+# never rewritten. If the database stops agreeing with what the mirror recorded -- an emergency
+# edit, a lost row, a bug -- the mirror refuses and names the first line that differs. That
+# disagreement is the whole point of keeping it.
+
+def _mirror_state_path(dest: Path) -> Path:
+    return Path(str(dest) + ".mirror.json")
+
+
+def _last_line(path: Path, size: int) -> bytes:
+    """The final line of `path` (with its LF), read backwards in 1 MB steps."""
+    with open(path, "rb") as fh:
+        pos, buf = size, b""
+        while pos > 0:
+            step = min(1 << 20, pos)
+            pos -= step
+            fh.seek(pos)
+            buf = fh.read(step) + buf
+            i = buf.rfind(b"\n", 0, len(buf) - 1)
+            if i != -1:
+                return buf[i + 1:]
+        return buf
+
+
+def _subject_lists(c, sids=None) -> dict:
+    """set id -> [parsed subject dict], for `sids` (or every set)."""
+    atoms = {aid: json.loads(b) for aid, b in c.execute("SELECT id, body FROM atoms")}
+    out: dict = {}
+    if sids is None:
+        # ⚠ EVERY set, members or not: an EMPTY subject list is a set with no member rows, and
+        # leaving it out rebuilt `"subjects":[]` as an absent key (measured 2026-12-04, found by
+        # the cutover-shaped test). `export_jsonl` had it right with `.get(sid, [])`.
+        sids = [r[0] for r in c.execute("SELECT id FROM sets")]
+        rows = c.execute("SELECT set_id, atom_id FROM set_members ORDER BY set_id, ord")
+    else:
+        sids = sorted(set(sids))
+        if not sids:
+            return out
+        q = ",".join("?" * len(sids))
+        rows = c.execute(f"SELECT set_id, atom_id FROM set_members WHERE set_id IN ({q}) "
+                         f"ORDER BY set_id, ord", sids)
+    for sid, aid in rows:
+        out.setdefault(sid, []).append(atoms[aid])
+    for sid in (sids or []):
+        out.setdefault(sid, [])
+    return out
+
+
+def mirror_jsonl(db_path, dest, *, verify: bool = False, lock_seconds: float = 60.0) -> dict:
+    """Bring the side mirror up to date with the database, append-only.
+
+    · no mirror yet: it is written in full (`export_jsonl`, every line checked).
+    · otherwise the mirror must be an exact prefix of the database. The cheap check (every run):
+      its size equals what the last run recorded and its last line's sha256 is the database's
+      `line_sha` for that row. If that fails, or `verify`, every mirror line is compared byte for
+      byte with the database row REBUILT from its content.
+    · then only the missing rows are appended, each rebuilt line checked against `line_sha`.
+
+    Refuses, leaving the mirror untouched, when the mirror is not a prefix (it names the first
+    differing line) or is longer than the database. With `verify`, returns the sha256 of the
+    whole mirror, which is what a backup must carry."""
+    from mcpcommon.appendlog import append_line, cross_process_lock, lock_for
+    db_path, dest = Path(db_path), Path(dest)
+    if not db_path.exists():
+        raise Unavailable(f"no ledger database at {db_path}")
+    state_path = _mirror_state_path(dest)
+    now = datetime.now(timezone.utc).isoformat()
+    if not dest.exists():
+        rep = export_jsonl(db_path, dest)
+        state_path.write_text(json.dumps({"seq": rep["records"], "bytes": rep["bytes"],
+                                          "updated": now}), encoding="utf-8")
+        return {"mode": "created", "records": rep["records"], "appended": rep["records"],
+                "bytes": rep["bytes"], "sha256": rep["sha256"], "dest": str(dest),
+                "verified": True}
+    with cross_process_lock(dest, lock_seconds):
+        c = connect(db_path, readonly=True)
+        try:
+            c.execute("BEGIN")
+            total = c.execute("SELECT count(*) FROM records").fetchone()[0]
+            size = dest.stat().st_size
+            try:
+                st = json.loads(state_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                st = None
+            known = None
+            if not verify and st and st.get("bytes") == size:
+                if st.get("seq") == 0 and size == 0:
+                    known = 0
+                elif st.get("seq", 0) > 0:
+                    row = c.execute("SELECT line_sha FROM records WHERE seq = ?",
+                                    (st["seq"],)).fetchone()
+                    if row and hashlib.sha256(_last_line(dest, size)).hexdigest() == row[0]:
+                        known = st["seq"]
+            h = None
+            if known is None:
+                # the full check: every mirror line against its row, rebuilt from content
+                lists = _subject_lists(c)
+                h = hashlib.sha256()
+                rows = c.execute("SELECT seq, body, subject_set, line_sha FROM records "
+                                 "ORDER BY seq")
+                known = 0
+                with open(dest, "rb") as fh:
+                    for raw in fh:
+                        h.update(raw)
+                        row = next(rows, None)
+                        if row is None:
+                            raise Unavailable(
+                                f"the mirror {dest} has more lines than the database has rows "
+                                f"({total}): the database lost rows the mirror recorded, or the "
+                                f"mirror belongs to another database. The mirror was not changed.")
+                        seq, body, sid, lsha = row
+                        line = rebuild_line(body, lists.get(sid) if sid is not None else None)
+                        if raw != line.encode("utf-8") or hashlib.sha256(raw).hexdigest() != lsha:
+                            raise Unavailable(
+                                f"the mirror {dest} differs from the database at line {seq}: the "
+                                f"database no longer holds what was recorded there (an emergency "
+                                f"edit, or damage). The mirror was not changed; it is the record "
+                                f"of what was. Compare line {seq} with get() for that record.")
+                        known = seq
+            appended = 0
+            if known < total:
+                tail = c.execute("SELECT seq, body, subject_set, line_sha FROM records "
+                                 "WHERE seq > ? ORDER BY seq", (known,)).fetchall()
+                lists = _subject_lists(c, [r[2] for r in tail if r[2] is not None])
+                chunks = []
+                for seq, body, sid, lsha in tail:
+                    data = rebuild_line(body, lists.get(sid) if sid is not None else None
+                                        ).encode("utf-8")
+                    if hashlib.sha256(data).hexdigest() != lsha:
+                        raise Unavailable(
+                            f"row {seq} does not rebuild to the line it was stored as; nothing "
+                            f"was appended to the mirror. Run verify_integrity.")
+                    chunks.append(data)
+                blob = b"".join(chunks)
+                # every line checked BEFORE any is written, then one write through the fleet's
+                # append gate (tests/test_one_append_path.py), fsynced
+                with lock_for(dest):
+                    append_line(dest, blob, fsync=True, _locked=True)
+                if h is not None:
+                    h.update(blob)
+                appended = len(chunks)
+                size += len(blob)
+            c.execute("COMMIT")
+        finally:
+            c.close()
+        state_path.write_text(json.dumps({"seq": total, "bytes": size, "updated": now}),
+                              encoding="utf-8")
+    out = {"mode": "verified" if h is not None else "appended", "records": total,
+           "appended": appended, "bytes": size, "dest": str(dest), "verified": h is not None}
+    if h is not None:
+        out["sha256"] = h.hexdigest()
+    return out
 
 
 def _remove_db_files(db) -> None:

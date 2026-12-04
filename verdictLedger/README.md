@@ -177,7 +177,8 @@ share the one 30s bound.
 
 - **`jsonl`** (the default): `records.jsonl` is the stream and the truth.
 - **`sqlite`** (2026-12-04): the truth is `records.jsonl.sqlite3` (or `ZPLEDGER_DB`), and
-  `records.jsonl` is its **export**. Each distinct subject dict is stored once and each
+  `records.jsonl` is a **side mirror**: a reference copy, never read back into the ledger.
+  Each distinct subject dict is stored once and each
   distinct subject list once, so memory follows distinct content rather than history. On the
   live stream of 2026-12-03 (33,877 records, 996 MB): database 146 MB; one process loading
   everything plus the inventory index, 310 MB committed (peak 372 MB) against 3,762 MB
@@ -185,13 +186,22 @@ share the one 30s bound.
 
 Byte identity is enforced, not hoped for. `db-import` refuses any non-canonical line and
 installs the database only when its export has the source's exact sha256. Every row keeps
-the sha256 of its exact line, and `db-export` checks each rebuilt line against it, writing
-nothing on the first mismatch. The supervisor runs that export before every backup, and a
-refused export stops the backup.
+the sha256 of its exact line, and every rebuilt line is checked against it before it is
+written anywhere.
 
-    python -m core.cli --data <records.jsonl> db-import    # once; byte-identical or refused
-    python -m core.cli --data <records.jsonl> db-export    # verified, atomic
-    python -m core.cli --data <records.jsonl> db-verify    # structural check, exit 1 on a problem
+**The mirror** (Tim, 2026-12-04: "a copy available for reference in a month's time. If we
+find out there's a problem"). The supervisor runs `db-mirror` as its own process every
+minute; no server writes it. It only ever grows. Bytes already in it are never rewritten, and
+if the database stops agreeing with what the mirror recorded (an emergency edit, a lost row,
+damage), it refuses and names the first differing line. Before every backup,
+`db-mirror --verify` compares every line with its row rebuilt from the database, and the
+backup pushes the mirror only if that passes and the committed parts hash to what was
+verified. Measured on the live data: a routine run takes 0.35 s, a verify run 12 s.
+
+    python -m core.cli --data <records.jsonl> db-import          # once; byte-identical or refused
+    python -m core.cli --data <records.jsonl> db-mirror [--verify]
+    python -m core.cli --data <records.jsonl> db-export --dest X # a fresh full copy, verified
+    python -m core.cli --data <records.jsonl> db-verify          # structural check, exit 1 on a problem
 
 A wrong mix refuses rather than guesses: `jsonl` with a database present (the file may be a
 stale export), or `sqlite` with no database beside a non-empty `records.jsonl`.

@@ -67,7 +67,8 @@ def _setup(tmp_path, n=5):
                   "workingDir": str(LEDGER),
                   "env": {"ZPLEDGER_DATA": str(data), "ZPLEDGER_BACKEND": "sqlite",
                           "ZPLOG_ENABLED": "0"}},
-        "backupExport": {"args": ["-m", "core.cli", "db-export"]}}]}
+        "backupExport": {"args": ["-m", "core.cli", "db-mirror", "--verify"]},
+        "sideJob": {"args": ["-m", "core.cli", "db-mirror"], "everyTicks": 2}}]}
     mpath = tmp_path / "manifest.json"
     mpath.write_text(json.dumps(manifest), encoding="utf-8")
     return repo, data, db, mpath
@@ -113,7 +114,7 @@ def test_a_tampered_database_stops_the_backup_and_keeps_the_last_export(tmp_path
     c.commit()
     c.close()
     res = _backup(repo, mpath)
-    assert not res["committed"] and "row 2" in res["error"], res
+    assert not res["committed"] and "line 2" in res["error"], res
     assert data.read_bytes() == good
 
 
@@ -147,3 +148,24 @@ def test_carried_hash_must_equal_the_export(tmp_path):
     out = _ps(f"Test-McpExportCarried -Dest '{f}' -Sha256 '{sha}'; "
               f"Test-McpExportCarried -Dest '{f}' -Sha256 '{'1' * 64}'")
     assert out.split() == ["False", "True"]                          # parts manifest wins
+
+
+def test_side_job_keeps_the_mirror_current_on_its_own_ticks(tmp_path):
+    """The mirror is written by a separate process on the supervisor's schedule, never by a
+    server's write path."""
+    repo, data, db, mpath = _setup(tmp_path)
+    run = (f"$m = Get-Content -Raw '{mpath}' | ConvertFrom-Json; "
+           f"Invoke-McpSideJobs -Manifest $m -Tick {{}}")
+    _ps(run.format(1))                                     # not due (everyTicks 2)
+    assert not data.exists()
+    _ps(run.format(2))
+    assert len(data.read_bytes().splitlines()) == 5
+    c = sqlstore.connect(db)
+    c.execute("BEGIN IMMEDIATE")
+    r = {"id": "s@b9#0", "step": "s", "basis": {"value": "b9"}, "revision": 0}
+    sqlstore.insert_record(c, r, schema.serialise(r) + "\n")
+    c.execute("COMMIT")
+    c.close()
+    _ps(run.format(4))
+    lines = data.read_bytes().splitlines()
+    assert len(lines) == 6 and json.loads(lines[-1])["id"] == "s@b9#0"

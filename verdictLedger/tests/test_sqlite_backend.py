@@ -403,3 +403,120 @@ def test_unknown_backend_is_refused(tmp_path, config_dir, monkeypatch):
     monkeypatch.setenv("ZPLEDGER_BACKEND", "postgres")
     with pytest.raises(UsageError):
         _ledger(tmp_path, config_dir)
+
+
+# -- the side mirror (Tim, 2026-12-04: the database is the truth; the JSON is a reference copy,
+# written by a separate process, to check against "in a month's time") ---------------------------
+
+def _mirror_setup(tmp_path, n=3):
+    s = SqlStore(tmp_path / "records.jsonl", tmp_path / "l.sqlite3")
+    for r in VARIED[:n]:
+        s.append(copy.deepcopy(r))
+    return s, tmp_path / "mirror.jsonl"
+
+
+def _export_bytes(s, tmp_path):
+    out = tmp_path / "check.jsonl"
+    sqlstore.export_jsonl(s.db_path, out)
+    return out.read_bytes()
+
+
+def test_mirror_is_created_then_only_appended(tmp_path):
+    s, m = _mirror_setup(tmp_path)
+    assert sqlstore.mirror_jsonl(s.db_path, m)["mode"] == "created"
+    first = m.read_bytes()
+    for r in VARIED[3:]:
+        s.append(copy.deepcopy(r))
+    rep = sqlstore.mirror_jsonl(s.db_path, m)
+    assert rep["mode"] == "appended" and rep["appended"] == len(VARIED) - 3
+    assert m.read_bytes().startswith(first)
+    assert m.read_bytes() == _export_bytes(s, tmp_path)
+    assert sqlstore.mirror_jsonl(s.db_path, m)["appended"] == 0           # idempotent
+
+
+def test_mirror_verify_returns_the_hash_of_what_is_on_disk(tmp_path):
+    s, m = _mirror_setup(tmp_path)
+    sqlstore.mirror_jsonl(s.db_path, m)
+    s.append(_rec(20, _subjects(2)))
+    rep = sqlstore.mirror_jsonl(s.db_path, m, verify=True)
+    assert rep["verified"] and rep["appended"] == 1 and rep["records"] == 4
+    assert rep["sha256"] == _sha(m)
+
+
+def test_mirror_refuses_when_the_database_changed_what_it_recorded(tmp_path):
+    """The month-later case: the database no longer holds what the mirror wrote down."""
+    s, m = _mirror_setup(tmp_path)
+    sqlstore.mirror_jsonl(s.db_path, m)
+    before = m.read_bytes()
+    body = schema.serialise({k: v for k, v in dict(VARIED[1], verdict="FAIL").items()
+                             if k != "subjects"})
+    _emergency(s.db_path, f"UPDATE records SET body = '{body}' WHERE seq = 2",
+               "records_no_content_update")
+    s.acknowledge_breaches("Tim", "test: an acknowledged edit still disagrees with the mirror")
+    s.append(_rec(30))
+    with pytest.raises(Unavailable, match="at line 2"):
+        sqlstore.mirror_jsonl(s.db_path, m, verify=True)
+    assert m.read_bytes() == before                                         # never rewritten
+
+
+def test_mirror_cheap_check_falls_back_to_the_full_one(tmp_path):
+    """A stale or missing state file must not let a damaged mirror be appended to."""
+    s, m = _mirror_setup(tmp_path)
+    sqlstore.mirror_jsonl(s.db_path, m)
+    data = m.read_bytes()
+    m.write_bytes(data.replace(b'"PASS"', b'"FAIL"', 1))                  # same size, damaged
+    (tmp_path / "mirror.jsonl.mirror.json").unlink()
+    s.append(_rec(40))
+    with pytest.raises(Unavailable, match="at line 1"):
+        sqlstore.mirror_jsonl(s.db_path, m)
+
+
+def test_mirror_cheap_check_catches_a_changed_last_line(tmp_path):
+    s, m = _mirror_setup(tmp_path)
+    sqlstore.mirror_jsonl(s.db_path, m)
+    data = m.read_bytes()
+    i = data.rstrip(b"\n").rfind(b"\n") + 1
+    m.write_bytes(data[:i] + data[i:].replace(b"PASS", b"FAIL", 1))        # same size, last line
+    s.append(_rec(41))
+    with pytest.raises(Unavailable, match="at line 3"):
+        sqlstore.mirror_jsonl(s.db_path, m)
+
+
+def test_mirror_never_copies_a_row_damaged_before_it_was_mirrored(tmp_path):
+    """A hand edit to a row the mirror has not reached yet must not enter the reference copy."""
+    s, m = _mirror_setup(tmp_path)
+    sqlstore.mirror_jsonl(s.db_path, m)
+    before = m.read_bytes()
+    s.append(_rec(50))
+    body = schema.serialise(dict(_rec(50), verdict="FAIL"))
+    _emergency(s.db_path, f"UPDATE records SET body = '{body}' WHERE seq = 4",
+               "records_no_content_update")
+    with pytest.raises(Unavailable, match="row 4 does not rebuild"):
+        sqlstore.mirror_jsonl(s.db_path, m)
+    assert m.read_bytes() == before
+
+
+def test_mirror_longer_than_the_database_is_refused(tmp_path):
+    s, m = _mirror_setup(tmp_path)
+    sqlstore.mirror_jsonl(s.db_path, m)
+    with open(m, "ab") as fh:
+        fh.write(b'{"id":"extra"}\n')
+    with pytest.raises(Unavailable, match="more lines than the database"):
+        sqlstore.mirror_jsonl(s.db_path, m, verify=True)
+
+
+def test_mirror_of_a_jsonl_stream_continues_it_byte_for_byte(tmp_path):
+    """The cutover shape: the frozen records.jsonl becomes the mirror's first lines."""
+    src = tmp_path / "records.jsonl"
+    _stream(src, VARIED[:4])
+    db = tmp_path / "records.jsonl.sqlite3"
+    sqlstore.import_jsonl(src, db)
+    s = SqlStore(src, db)
+    for r in VARIED[4:]:
+        s.append(copy.deepcopy(r))
+    rep = sqlstore.mirror_jsonl(db, src)                                    # no state file yet
+    assert rep["mode"] == "verified" and rep["appended"] == len(VARIED) - 4
+    j = tmp_path / "j" / "records.jsonl"
+    j.parent.mkdir()
+    _stream(j, VARIED)
+    assert src.read_bytes() == j.read_bytes()
