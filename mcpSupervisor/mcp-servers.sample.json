@@ -91,9 +91,14 @@
           "ZPLEDGER_REPO": "C:\\Workspace\\ZeroParadox",
           "ZPLEDGER_HOST": "127.0.0.1",
           "ZPLEDGER_PORT": "8011",
-          "ZPLEDGER_ACTOR": "mcp"
+          "ZPLEDGER_ACTOR": "mcp",
+          "ZPLEDGER_BACKEND": "sqlite"
         }
       },
+      "_backupExport": "2026-12-04: the ledger truth is SQLite; records.jsonl is an append-only side MIRROR. Before every backup this verifies every mirror line against its row rebuilt from the database and prints the sha256 the committed parts must equal; a failure commits NOTHING.",
+      "backupExport": { "args": ["-m", "core.cli", "db-mirror", "--verify"] },
+      "_sideJob": "The mirror writer, its own process every 2 polls (~1 min). Never part of a server write path.",
+      "sideJob": { "args": ["-m", "core.cli", "db-mirror"], "everyTicks": 2 },
       "requiredEnv": [],
       "identity": {
         "_comment": "cmdlineMatch MUST be unique across servers. Get-McpServerProcess matches on processName + command-line substring ONLY - no working directory, no port - and Stop-McpServer force-kills every machine-wide match. sjv holds 'mcp_server.server' and gitRobot holds 'gitrobot_server.server'; sharing either would make a repair on one kill the other.",
@@ -184,7 +189,8 @@
           "ZPLEDGER_REPO": "C:\\Workspace\\ZeroParadox",
           "ZPLEDGER_ACTOR": "mcp",
           "SIGNAPPROVE_HOST": "127.0.0.1",
-          "SIGNAPPROVE_PORT": "8015"
+          "SIGNAPPROVE_PORT": "8015",
+          "ZPLEDGER_BACKEND": "sqlite"
         }
       },
       "requiredEnv": [],
