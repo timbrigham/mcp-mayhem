@@ -492,3 +492,79 @@ def test_searched_block_names_files_indexed_with_replacements(env):
     clean = store.search("poles", roots=["memory"])["searched"]
     assert clean["decode_replaced"] == 0 and "UTF-8" not in clean["statement"]
     assert store.search("poles", path_glob="a.md")["searched"]["decode_replaced"] == 0
+
+
+# ---------------------------------------------------------------- WAL housekeeping
+
+def test_checkpoint_truncates_the_wal_and_loses_nothing(env):
+    store, *_ = env
+    store.scan()
+    before = store.search('"four poles"', fresh=False)["total"]
+    assert store.wal_bytes() > 0                       # floor: there was something to fold in
+    out = store.checkpoint()
+    assert out["state"] == "done" and out["wal_bytes_before"] > 0
+    assert out["wal_bytes_after"] == 0 == store.wal_bytes()
+    assert store.search('"four poles"', fresh=False)["total"] == before
+    st = store.status()
+    assert st["last_checkpoint"]["state"] == "done" and st["checkpoint_seconds"] == 3600
+
+
+def test_a_reader_blocking_the_checkpoint_reports_busy(env):
+    import sqlite3
+    store, *_ = env
+    store.scan()
+    r = sqlite3.connect(store.db_path)
+    r.execute("BEGIN")
+    r.execute("SELECT COUNT(*) FROM files").fetchone()  # holds a read snapshot
+    try:
+        t0 = time.monotonic()
+        out = store.checkpoint()
+        # bounded: a blocked checkpoint holds the scan lock, so it must give up quickly
+        assert time.monotonic() - t0 < 10, "checkpoint stalled behind a reader"
+        assert out["state"] == "busy" and "reader" in out["reason"]
+        assert store.status()["last_checkpoint"]["state"] == "busy"
+    finally:
+        r.rollback()
+        r.close()
+    assert store.checkpoint()["state"] == "done"
+
+
+def test_status_says_never_before_any_checkpoint(env):
+    store, *_ = env
+    assert store.status()["last_checkpoint"] == {"state": "never"}
+
+
+def test_background_checkpoints_at_startup_then_on_schedule(env, monkeypatch):
+    import threading
+    store, *_ = env
+    calls = []
+    real = store.checkpoint
+    monkeypatch.setattr(store, "checkpoint", lambda wait=60: (calls.append(1), real(wait))[1])
+    store.rescan_seconds, store.checkpoint_seconds = 0.05, 3600
+    stop = threading.Event()
+    t = threading.Thread(target=store.run_background, args=(stop,), daemon=True)
+    t.start()
+    time.sleep(0.6)
+    stop.set(); t.join(5)
+    assert len(calls) == 1                              # at startup, then not again within the hour
+    assert store.last_checkpoint["state"] == "done"
+
+
+def test_a_busy_checkpoint_is_retried_on_the_next_tick(env, monkeypatch):
+    import threading
+    store, *_ = env
+    states = iter(["busy", "busy", "done"])
+    calls = []
+
+    def fake(wait=60):
+        calls.append(1)
+        return {"state": next(states, "done")}
+
+    monkeypatch.setattr(store, "checkpoint", fake)
+    store.rescan_seconds, store.checkpoint_seconds = 0.05, 3600
+    stop = threading.Event()
+    t = threading.Thread(target=store.run_background, args=(stop,), daemon=True)
+    t.start()
+    time.sleep(0.8)
+    stop.set(); t.join(5)
+    assert len(calls) == 3                              # busy, busy, done, then the hour wait

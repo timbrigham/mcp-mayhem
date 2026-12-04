@@ -37,6 +37,10 @@ class StatusResult(Result, total=False):
     index_bytes: int
     config_path: str
     rescan_seconds: int
+    wal_bytes: int
+    wal_size_limit: int
+    checkpoint_seconds: int
+    last_checkpoint: dict[str, Any]
     blocks: int
     files_decode_replaced: int
     max_block_lines: int

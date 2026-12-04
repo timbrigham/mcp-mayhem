@@ -62,6 +62,21 @@ result. Only a changed hash re-indexes a file.
 Measured 2026-12-03 over 8,852 files (88.7 MB): stat walk 0.4 s; read and hash 0.57 s with the
 files in the OS cache, 15.4 s cold.
 
+## Disk housekeeping
+
+Every scan commits each root in its own transaction, so indexed data is durable as soon as a
+scan finishes. SQLite writes those commits to a side file (`index.sqlite3-wal`) first and folds
+them into the main file automatically, but never shrinks the side file: measured 2026-12-03, it
+had reached 256 MB beside a 270 MB index. So:
+
+- a `TRUNCATE` checkpoint runs shortly after startup and then every `checkpoint_seconds`
+  (default 3600), folding the side file in and cutting it to zero bytes;
+- `journal_size_limit` caps the side file at 64 MB between checkpoints;
+- a checkpoint blocked by an active reader gives up after 2 s, reports `busy`, and is retried on
+  the next rescan rather than an hour later. Nothing is lost either way.
+
+`status()` reports `wal_bytes` and `last_checkpoint` (`never` until the first one runs).
+
 It is a plain SHA-256, deliberately not a git blob id: most notes are uncommitted, and a field
 named as a git object would read as "these bytes are in git", which nothing checks.
 

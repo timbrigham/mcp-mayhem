@@ -39,6 +39,12 @@ from typing import Iterable, Optional
 # widest span a NEAR query can bridge. Measured on the notes: most paragraphs are 1-10 lines.
 MAX_BLOCK_LINES = 40
 DEFAULT_RESCAN_SECONDS = 60
+# The WAL. Measured 2026-12-03: index.sqlite3-wal had grown to 256 MB beside a 270 MB index.
+# Its pages were checkpointed (SQLite does that automatically at ~1,000 pages) but the FILE
+# never shrinks, so a day of rebuilds left it at its high-water mark. Tim: "maybe once an
+# hour". So: a TRUNCATE checkpoint every checkpoint_seconds, plus a size cap between them.
+DEFAULT_CHECKPOINT_SECONDS = 3600
+WAL_SIZE_LIMIT = 64 * 1024 * 1024
 MODES = ("words", "stem", "substring")
 # 2 (2026-12-03): files are identified by CONTENT, `sha256`, not by (mtime, size). An index
 # built under 1 has no hashes, so it is dropped and rebuilt rather than trusted.
@@ -145,7 +151,7 @@ def content_digest(rows: Iterable[tuple[str, str, str]]) -> str:
     return h.hexdigest()
 
 
-def load_config(path: Path) -> tuple[list[Root], int]:
+def load_config(path: Path) -> tuple[list[Root], int, int]:
     try:
         raw = json.loads(path.read_text(encoding="utf-8-sig"))
     except FileNotFoundError:
@@ -174,7 +180,8 @@ def load_config(path: Path) -> tuple[list[Root], int]:
         # An empty admission set is its own state, never "everything is covered".
         raise NotesError("roots config %s names no roots" % path,
                          "`roots` lists at least one root", "config")
-    return roots, int(raw.get("rescan_seconds") or DEFAULT_RESCAN_SECONDS)
+    return (roots, int(raw.get("rescan_seconds") or DEFAULT_RESCAN_SECONDS),
+            int(raw.get("checkpoint_seconds") or DEFAULT_CHECKPOINT_SECONDS))
 
 
 def enclosing_git_tree(p: Path) -> Optional[Path]:
@@ -345,7 +352,9 @@ class Store:
     def __init__(self, config_path: Path, db_path: Path):
         self.config_path = Path(config_path)
         self.db_path = Path(db_path).resolve()
-        self.roots, self.rescan_seconds = load_config(self.config_path)
+        self.roots, self.rescan_seconds, self.checkpoint_seconds = load_config(
+            self.config_path)
+        self.last_checkpoint: Optional[dict] = None
         self.by_name = {r.name: r for r in self.roots}
         for r in self.roots:
             rp = r.path.resolve()
@@ -393,6 +402,9 @@ class Store:
         c = sqlite3.connect(self.db_path, timeout=30)
         c.execute("PRAGMA journal_mode=WAL")
         c.execute("PRAGMA synchronous=NORMAL")
+        # After a checkpoint resets the WAL, SQLite truncates the file to this size, so the
+        # file is bounded between the hourly TRUNCATE checkpoints rather than only at them.
+        c.execute("PRAGMA journal_size_limit=%d" % WAL_SIZE_LIMIT)
         return c
 
     # ------------------------------------------------------------------ indexing
@@ -546,12 +558,60 @@ class Store:
         finally:
             self._scan_lock.release()
 
+    def wal_bytes(self) -> int:
+        w = Path(str(self.db_path) + "-wal")
+        return w.stat().st_size if w.exists() else 0
+
+    def checkpoint(self, wait: float = 60) -> dict:
+        """Fold the WAL into the main file and TRUNCATE the WAL to zero bytes.
+
+        Data is already COMMITTED before this runs (each scan commits per root); this is
+        housekeeping of the side file, not durability. Taken under the scan lock so it never
+        races our own writer. A reader holding a snapshot can still block the TRUNCATE: SQLite
+        then reports busy, nothing is lost, and the caller retries on the next rescan tick."""
+        before = self.wal_bytes()
+        if not self._scan_lock.acquire(timeout=wait):
+            out = {"state": "busy", "reason": "a scan held the lock", "at": _now(),
+                   "wal_bytes_before": before, "wal_bytes_after": before}
+            self.last_checkpoint = out
+            return out
+        try:
+            with self._connect() as c:
+                # ⚠ SHORT busy timeout, not the connection's 30 s. Measured 2026-12-03: a reader
+                # holding a snapshot made the TRUNCATE wait the full 30 s, holding the scan lock,
+                # so every search's fresh scan stalled behind housekeeping. Busy is a fine answer:
+                # it is retried on the next tick.
+                c.execute("PRAGMA busy_timeout=2000")
+                busy, log_frames, done = c.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        finally:
+            self._scan_lock.release()
+        out = {"state": "busy" if busy else "done", "at": _now(), "log_frames": log_frames,
+               "checkpointed_frames": done, "wal_bytes_before": before,
+               "wal_bytes_after": self.wal_bytes()}
+        if busy:
+            out["reason"] = "a reader held a snapshot; retried on the next rescan"
+        self.last_checkpoint = out
+        return out
+
     def run_background(self, stop: threading.Event) -> None:
+        # The first checkpoint follows the first scan, so a WAL left large by an earlier run
+        # is cleared at startup rather than an hour later.
+        next_ckpt = time.monotonic()
         while not stop.is_set():
             try:
                 self.scan(wait=0, full=True)
             except NotesError:
                 pass                                   # a query-triggered scan holds the lock
+            if time.monotonic() >= next_ckpt:
+                try:
+                    done = self.checkpoint(wait=5)["state"] == "done"
+                except sqlite3.Error as exc:
+                    self.last_checkpoint = {"state": "error", "error": repr(exc), "at": _now(),
+                                            "wal_bytes_before": self.wal_bytes(),
+                                            "wal_bytes_after": self.wal_bytes()}
+                    done = False
+                # A blocked checkpoint is retried on the next tick, not an hour later.
+                next_ckpt = time.monotonic() + (self.checkpoint_seconds if done else 0)
             stop.wait(self.rescan_seconds)
 
     # ------------------------------------------------------------------ reading
@@ -782,5 +842,8 @@ class Store:
                 "index_path": str(self.db_path),
                 "index_bytes": self.db_path.stat().st_size if self.db_path.exists() else 0,
                 "config_path": str(self.config_path), "rescan_seconds": self.rescan_seconds,
+                "wal_bytes": self.wal_bytes(), "wal_size_limit": WAL_SIZE_LIMIT,
+                "checkpoint_seconds": self.checkpoint_seconds,
+                "last_checkpoint": self.last_checkpoint or {"state": "never"},
                 "blocks": chunks, "files_decode_replaced": replaced,
                 "max_block_lines": MAX_BLOCK_LINES, "modes": list(MODES)}
