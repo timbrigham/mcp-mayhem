@@ -535,6 +535,88 @@ function Join-McpStreamParts {
   return [pscustomobject]@{ Source = $m.source; Bytes = $m.bytes; Sha256 = $got }
 }
 
+function Invoke-McpBackupExport {
+  <#
+    .SYNOPSIS
+      Run one server's declared `backupExport` command and return what it exported.
+
+    ⭐ 2026-12-04: verdictLedger's truth moved into a SQLite database, and what the backup carries
+    is its JSONL EXPORT. The export must run before every backup, with the SERVER'S OWN exe,
+    working directory and env (so it reads the same ZPLEDGER_DATA the server writes), and it
+    prints JSON with `sha256` and `dest`. The export itself refuses unless every line rebuilds to
+    its stored hash (core/sqlstore.py export_jsonl), so a successful export is a verified one.
+
+    Returns [pscustomobject]@{ Ok; Name; Dest; Sha256; Records; Error }. Never throws.
+  #>
+  param([Parameter(Mandatory)]$Server)
+  $name = $Server.name
+  $res = [pscustomobject]@{ Ok = $false; Name = $name; Dest = $null; Sha256 = $null
+                            Records = $null; Error = $null }
+  $saved = @{}
+  $tmpOut = [IO.Path]::GetTempFileName()
+  $tmpErr = [IO.Path]::GetTempFileName()
+  try {
+    $exe = Resolve-McpExe -Server $Server
+    $envObj = $Server.start.env
+    if ($envObj) {
+      foreach ($p in $envObj.PSObject.Properties) {
+        $saved[$p.Name] = [Environment]::GetEnvironmentVariable($p.Name)
+        Set-Item -Path "Env:$($p.Name)" -Value (Resolve-McpToken ([string]$p.Value))
+      }
+    }
+    # ⚠ PS 5.1 Start-Process joins these with spaces and does NOT quote them: an argument
+    # containing a space would split. The declared args are module flags, not paths.
+    $exportArgs = @($Server.backupExport.args | ForEach-Object { Resolve-McpToken ([string]$_) })
+    $proc = Start-Process -FilePath $exe -ArgumentList $exportArgs -NoNewWindow -Wait -PassThru `
+      -WorkingDirectory (Resolve-McpToken ([string]$Server.start.workingDir)) `
+      -RedirectStandardOutput $tmpOut -RedirectStandardError $tmpErr
+    $out = Get-Content -Raw -Path $tmpOut -ErrorAction SilentlyContinue
+    $err = Get-Content -Raw -Path $tmpErr -ErrorAction SilentlyContinue
+    if ($proc.ExitCode -ne 0) {
+      $tail = ("$err $out").Trim()
+      if ($tail.Length -gt 400) { $tail = $tail.Substring($tail.Length - 400) }
+      $res.Error = "$name export exited $($proc.ExitCode): $tail"
+      return $res
+    }
+    $j = $out.Substring($out.IndexOf('{')) | ConvertFrom-Json
+    if (-not $j.sha256 -or -not $j.dest) {
+      $res.Error = "$name export printed no sha256/dest"
+      return $res
+    }
+    $res.Dest = [string]$j.dest; $res.Sha256 = [string]$j.sha256; $res.Records = $j.records
+    $res.Ok = $true
+  } catch {
+    $res.Error = "$name export failed: $($_.Exception.Message)"
+  } finally {
+    foreach ($k in $saved.Keys) {
+      if ($null -eq $saved[$k]) { Remove-Item -Path "Env:$k" -ErrorAction SilentlyContinue }
+      else { Set-Item -Path "Env:$k" -Value $saved[$k] }
+    }
+    Remove-Item -Path $tmpOut, $tmpErr -ErrorAction SilentlyContinue
+  }
+  return $res
+}
+
+function Test-McpExportCarried {
+  <#
+    .SYNOPSIS
+      Does what is about to be committed carry exactly the bytes the export wrote?
+
+    A large stream reaches git as parts (Split-McpLargeStream), whose manifest records the
+    SHA-256 of the whole source; a small one goes whole. Either way the hash must equal the
+    export's, or the backup would push something other than what was verified.
+  #>
+  param([Parameter(Mandatory)][string]$Dest, [Parameter(Mandatory)][string]$Sha256)
+  $manifest = Join-Path ($Dest + '.parts') 'manifest.json'
+  if (Test-Path $manifest) {
+    $m = Get-Content -Raw -Path $manifest | ConvertFrom-Json
+    $have = [string]$m.sha256
+  } else {
+    $have = (Get-FileHash -Algorithm SHA256 -Path $Dest).Hash.ToLower()
+  }
+  return ($have -eq $Sha256.ToLower())
+}
+
 function Invoke-McpBackup {
   <#
     .SYNOPSIS
@@ -558,7 +640,10 @@ function Invoke-McpBackup {
   #>
   param(
     [Parameter(Mandatory)][string]$RepoPath,
-    [string]$Reason = 'scheduled'
+    [string]$Reason = 'scheduled',
+    # the manifest, so servers that declare `backupExport` are exported first. ⚠ Omitting it
+    # skips the exports, which is only right for a repo with no exported streams.
+    [object]$Manifest = $null
   )
   $marker = Join-Path $RepoPath 'last-backup.json'
   $result = [ordered]@{
@@ -572,6 +657,23 @@ function Invoke-McpBackup {
       return $result
     }
 
+    # ⛔⛔ EXPORTS FIRST, AND A FAILED EXPORT STOPS THE BACKUP. Carrying on would commit the
+    # PREVIOUS export and report `pushed: true` while the newest verdicts were never offsite: a
+    # success that is not one. Stopping leaves `pushed` false, so `mcp.ps1 status` goes red.
+    $exported = @()
+    if ($Manifest) {
+      foreach ($s in $Manifest.servers) {
+        if ($s.PSObject.Properties.Name -notcontains 'backupExport') { continue }
+        $e = Invoke-McpBackupExport -Server $s
+        if (-not $e.Ok) {
+          $result.error = "export before backup failed - NOTHING committed: $($e.Error)"
+          Write-McpLog -Level 'ERROR' -Message "backup: $($result.error)"
+          return $result
+        }
+        $exported += $e
+      }
+    }
+
     $intact = Test-McpStreamIntact -RepoPath $RepoPath
     if (-not $intact.Ok) {
       # Not an error. A torn tail means a write was in flight; the next round gets it.
@@ -583,6 +685,19 @@ function Invoke-McpBackup {
     # ⛔ Before staging: an oversized stream must reach git as parts, never whole. See
     # Split-McpLargeStream. It THROWS on an unsplittable record, which lands in the catch below.
     $null = Split-McpLargeStream -RepoPath $RepoPath
+
+    foreach ($e in $exported) {
+      if (-not (Test-McpExportCarried -Dest $e.Dest -Sha256 $e.Sha256)) {
+        $result.error = "$($e.Name): what would be committed is not the verified export " +
+                        "(sha256 $($e.Sha256)) - NOTHING committed"
+        Write-McpLog -Level 'ERROR' -Message "backup: $($result.error)"
+        return $result
+      }
+    }
+    if ($exported.Count -gt 0) {
+      $result['exports'] = @($exported | ForEach-Object {
+          [ordered]@{ name = $_.Name; records = $_.Records; sha256 = $_.Sha256 } })
+    }
 
     $null = git -C $RepoPath add -A
     $null = git -C $RepoPath diff --cached --quiet
@@ -614,7 +729,7 @@ function Invoke-McpBackup {
     $result.error = $_.Exception.Message
     Write-McpLog -Level 'ERROR' -Message "backup: $($result.error)"
   } finally {
-    try { ($result | ConvertTo-Json -Compress) | Set-Content -Path $marker -Encoding utf8 } catch { }
+    try { ($result | ConvertTo-Json -Compress -Depth 6) | Set-Content -Path $marker -Encoding utf8 } catch { }
   }
   return $result
 }
@@ -651,4 +766,5 @@ Export-ModuleMember -Function `
   Write-McpLog, Get-McpManifest, Resolve-McpToken, Get-McpServer, Get-McpListenerPid, Get-McpChildProcess, `
   Get-McpServerProcess, Test-McpHttp, Get-McpHealth, Get-McpRepairAction, Stop-McpServer, Test-McpRequiredEnv, `
   Resolve-McpExe, Start-McpServer, Repair-McpServer, `
-  Test-McpStreamIntact, Split-McpLargeStream, Join-McpStreamParts, Invoke-McpBackup, Get-McpBackupAge
+  Test-McpStreamIntact, Split-McpLargeStream, Join-McpStreamParts, Invoke-McpBackup, Get-McpBackupAge, `
+  Invoke-McpBackupExport, Test-McpExportCarried

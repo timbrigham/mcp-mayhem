@@ -171,6 +171,40 @@ signApprove, below), so `Store.append` also holds an OS lock on `records.jsonl.l
 (`mcpcommon.appendlog.cross_process_lock`) across precheck, write and stamp. Both waits
 share the one 30s bound.
 
+## Storage backends: `jsonl` and `sqlite`
+
+`ZPLEDGER_BACKEND` names the backend; it is never inferred from which files exist.
+
+- **`jsonl`** (the default): `records.jsonl` is the stream and the truth.
+- **`sqlite`** (2026-12-04): the truth is `records.jsonl.sqlite3` (or `ZPLEDGER_DB`), and
+  `records.jsonl` is its **export**. Each distinct subject dict is stored once and each
+  distinct subject list once, so memory follows distinct content rather than history. On the
+  live stream of 2026-12-03 (33,877 records, 996 MB): database 146 MB; one process loading
+  everything plus the inventory index, 310 MB committed (peak 372 MB) against 3,762 MB
+  (peak 4,718 MB) for `jsonl`.
+
+Byte identity is enforced, not hoped for. `db-import` refuses any non-canonical line and
+installs the database only when its export has the source's exact sha256. Every row keeps
+the sha256 of its exact line, and `db-export` checks each rebuilt line against it, writing
+nothing on the first mismatch. The supervisor runs that export before every backup, and a
+refused export stops the backup.
+
+    python -m core.cli --data <records.jsonl> db-import    # once; byte-identical or refused
+    python -m core.cli --data <records.jsonl> db-export    # verified, atomic
+    python -m core.cli --data <records.jsonl> db-verify    # structural check, exit 1 on a problem
+
+A wrong mix refuses rather than guesses: `jsonl` with a database present (the file may be a
+stale export), or `sqlite` with no database beside a non-empty `records.jsonl`.
+
+**Emergency edits** are possible and never silent. Triggers refuse UPDATE and DELETE of
+content from every connection, as a guard rail against accidents, not a lock. To restore:
+stop verdictLedger and signApprove, `DROP TRIGGER records_no_content_update`, edit the row
+(`body` is canonical JSON text; subjects live in `atoms`/`sets`, shared between records), and
+recreate the trigger (its text is in `core/sqlstore.py` `SCHEMA`). `verify_integrity` then
+reports `MODIFIED` and names the rows, and the breach stays until a person runs
+`python -m core.cli integrity-ack --who <name> --reason <why>`, which re-stamps every hash
+over the content as it now is.
+
 ## Human records are queued here and written only on approval
 
 `who` is never verified, so a `signature` or `override` written straight to this server

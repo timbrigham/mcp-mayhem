@@ -18,8 +18,8 @@ from typing import Any, Optional
 
 from core import config as config_mod
 from core import schema, validate as validate_mod
-from core.errors import ConfigError, UsageError, ValidationFailure
-from core.store import GENESIS_STEP, Store
+from core.errors import ConfigError, Unavailable, UsageError, ValidationFailure
+from core.store import GENESIS_STEP, SqlStore, Store
 
 
 def _now() -> str:
@@ -56,8 +56,28 @@ class Ledger:
             self.config = None
             self.config_error = str(exc)
         lock = self.config.lock if self.config else {"soft_seconds": 5, "hard_seconds": 30}
-        self.store = Store(self.data_path, soft_seconds=lock["soft_seconds"],
-                           hard_seconds=lock["hard_seconds"])
+        # ⛔ THE BACKEND IS NAMED, NEVER INFERRED FROM WHICH FILES HAPPEN TO EXIST (2026-12-04).
+        # Under `sqlite`, records.jsonl is an EXPORT that lags the database between exports; a
+        # process that guessed "jsonl" from its presence would serve that stale copy as the
+        # truth and append to it, forking the ledger. So jsonl mode refuses outright when the
+        # database exists, and sqlite mode refuses when only a non-empty export exists.
+        backend = os.environ.get("ZPLEDGER_BACKEND", "jsonl").strip().lower()
+        db_path = Path(os.environ.get("ZPLEDGER_DB") or str(self.data_path) + ".sqlite3")
+        if backend == "sqlite":
+            self.store = SqlStore(self.data_path, db_path, soft_seconds=lock["soft_seconds"],
+                                  hard_seconds=lock["hard_seconds"])
+        elif backend == "jsonl":
+            if db_path.exists():
+                raise Unavailable(
+                    f"ZPLEDGER_BACKEND is jsonl (or unset) but the ledger database {db_path} "
+                    f"exists: {self.data_path} is only its export and may be stale. Set "
+                    f"ZPLEDGER_BACKEND=sqlite; to roll back, export first, then move the "
+                    f"database aside.")
+            self.store = Store(self.data_path, soft_seconds=lock["soft_seconds"],
+                               hard_seconds=lock["hard_seconds"])
+        else:
+            raise UsageError(f"ZPLEDGER_BACKEND={backend!r} is not a backend",
+                             "set ZPLEDGER_BACKEND to 'sqlite' or 'jsonl' (the default)")
 
     # -- guards ----------------------------------------------------------------
 

@@ -120,6 +120,11 @@ def main() -> None:
                ZPLEDGER_DATA=str(work / "records.jsonl"),
                ZPLEDGER_POLICY=str(CONFIG / "policy.example.json"),
                ZPLEDGER_REQUIRED=str(CONFIG / "required.example.json"),
+               # ⚠ PINNED: this example reads records.jsonl itself (the pass-only view below),
+               # which is the stream only under the jsonl backend. Under sqlite the file is an
+               # export, and an inherited ZPLEDGER_BACKEND=sqlite made stage 3 print 0 of 0
+               # (measured 2026-12-04). The example documents the file format, so it pins it.
+               ZPLEDGER_BACKEND="jsonl",
                ZPLOG_ENABLED="0")
     (work / "records.jsonl").write_bytes(b"")
 

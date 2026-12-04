@@ -121,7 +121,7 @@ try {
     # poll loop -- the reason this process exists -- cannot be killed by a backup.
     if (($tick - $lastBackupTick) -ge $backupEvery) {
       $lastBackupTick = $tick
-      $null = Invoke-McpBackup -RepoPath $backupRepo -Reason "supervisor tick $tick"
+      $null = Invoke-McpBackup -RepoPath $backupRepo -Reason "supervisor tick $tick" -Manifest $manifest
     }
     Start-Sleep -Seconds $poll
   }

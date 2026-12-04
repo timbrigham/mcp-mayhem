@@ -66,6 +66,47 @@ def cmd_integrity_ack(args) -> int:
     return 0
 
 
+def _db_path(args) -> Path:
+    if not args.data:
+        raise UsageError("no stream path", "pass --data <records.jsonl> or set ZPLEDGER_DATA")
+    return Path(os.environ.get("ZPLEDGER_DB") or str(args.data) + ".sqlite3")
+
+
+def cmd_db_import(args) -> int:
+    """records.jsonl -> database, installed only when its export is byte-identical."""
+    from core import sqlstore
+    _emit(sqlstore.import_jsonl(args.data, _db_path(args)))
+    return 0
+
+
+def cmd_db_export(args) -> int:
+    """database -> JSONL (default: the --data path), every line checked against its stored
+    hash; the destination is replaced atomically or not at all."""
+    from core import sqlstore
+    _emit(sqlstore.export_jsonl(_db_path(args), args.dest or args.data))
+    return 0
+
+
+def cmd_db_verify(args) -> int:
+    """Structural verification, read-only. Exit 1 when anything does not verify."""
+    from core import sqlstore
+    db = _db_path(args)
+    if not db.exists():
+        raise UsageError(f"no ledger database at {db}",
+                         "a database exists at --data's path + '.sqlite3' (or at ZPLEDGER_DB): "
+                         "create it from the stream with `python -m core.cli --data "
+                         "<records.jsonl> db-import`, or point ZPLEDGER_DB at the existing one")
+    c = sqlstore.connect(db, readonly=True)
+    try:
+        c.execute("BEGIN")
+        report = sqlstore.verify(c)
+        c.execute("COMMIT")
+    finally:
+        c.close()
+    _emit(report)
+    return 1 if report["problems"] else 0
+
+
 def cmd_validate(args) -> int:
     record = json.loads(Path(args.file).read_text(encoding="utf-8"))
     result = _ledger(args).validate(record)
@@ -300,6 +341,14 @@ def build_parser() -> argparse.ArgumentParser:
     ia.add_argument("--who", required=True, help="the person accepting the bytes")
     ia.add_argument("--reason", required=True, help="why the bytes are trusted")
     ia.set_defaults(func=cmd_integrity_ack)
+
+    sub.add_parser("db-import", help="import --data into a new database; installed only if "
+                   "its export is byte-identical").set_defaults(func=cmd_db_import)
+    dx = sub.add_parser("db-export", help="export the database to JSONL, every line verified")
+    dx.add_argument("--dest", help="where to write (default: --data)")
+    dx.set_defaults(func=cmd_db_export)
+    sub.add_parser("db-verify", help="structural verification of the database (exit 1 on any "
+                   "problem)").set_defaults(func=cmd_db_verify)
 
     v = sub.add_parser("validate", help="validate a record file; no write")
     v.add_argument("file")

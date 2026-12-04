@@ -309,7 +309,7 @@ class Store:
         self.path = Path(path)
         self.soft = soft_seconds
         self.hard = hard_seconds
-        self._cache = _cache_for(self.path)
+        self._cache = self._open_cache()
         # ⛔ THE PROCESS-WIDE writer lock for this stream — see the banner above _CACHES.
         self._lock = self._cache.writer_lock
         # ⚠ These MUST be durable, not per-process. Every MCP call constructs a
@@ -340,6 +340,13 @@ class Store:
         # ⚠ DETECTION, NOT PREVENTION -- sjv's own framing, and the honest one. Nothing here can
         # stop a text editor. What it can do is refuse to keep saying "healthy" afterwards.
         self._integrity_path = Path(str(self.path) + ".integrity.json")
+
+    def _open_cache(self):
+        return _cache_for(self.path)
+
+    # what `health` names when integrity breaks
+    _modified_problem = ("the stream on disk does not match the hash stamped after the last "
+                         "append — something wrote to records.jsonl other than this server")
 
     # -- reading ---------------------------------------------------------------
 
@@ -804,9 +811,7 @@ class Store:
         # would be its own false claim. It is reported and it does not alarm.
         integrity = self.verify_integrity()
         if integrity.get("state") == "MODIFIED":
-            problems.append(
-                "the stream on disk does not match the hash stamped after the last append — "
-                "something wrote to records.jsonl other than this server")
+            problems.append(self._modified_problem)
         return {
             "records": count,
             "integrity": integrity,
@@ -822,3 +827,294 @@ class Store:
             "problems": problems,
             "healthy": not problems,
         }
+
+
+# =================================================================================================
+# THE SQLITE BACKEND (2026-12-04). Same Store API, same `_State`, same `_fold`, same incremental
+# `subject_index`: every caller of `records()` / `tips()` / `get()` is untouched. What changes is
+# where the bytes live (core/sqlstore.py) and what a record's `subjects` IS in memory: one shared,
+# read-only list per distinct subject set. Measured on the live stream: 3,362 MB -> 212 MB.
+#
+# ⭐ FOREIGN CHANGES ARE NOTICED BY `PRAGMA data_version`, which moves when ANOTHER connection
+# commits and never for this connection's own commits. That is exactly the split the JSONL cache
+# made with its own-append fast path: our own appends are folded at append time; anything else
+# (signApprove's appends, `core.cli`, a person editing in an emergency) triggers a full structural
+# verification (0.75 s on the live data, cheaper than the old 1 GB hash) before anything is served.
+# =================================================================================================
+
+import sqlite3 as _sqlite3
+
+from core import sqlstore as _sql
+
+_DB_CACHES: dict = {}
+
+
+def _db_cache_for(db_path: Path, breaches_path: Path) -> "_DbCache":
+    key = str(Path(db_path).resolve())
+    with _CACHES_LOCK:
+        c = _DB_CACHES.get(key)
+        if c is None:
+            c = _DB_CACHES[key] = _DbCache(Path(key), breaches_path)
+        return c
+
+
+def _record_db_breach(breaches_path: Path, report: dict) -> None:
+    """Sticky, like the JSONL breach: stays until a person acknowledges it. One entry per distinct
+    finding, so re-reading the same damaged database does not append the same breach forever."""
+    try:
+        entries = json.loads(breaches_path.read_text(encoding="utf-8"))
+        entries = entries if isinstance(entries, list) else []
+    except (OSError, ValueError):
+        entries = []
+    sig = [report["problem_count"], report["problems"][:1]]
+    if any(not e.get("acknowledged") and [e.get("problem_count"), (e.get("problems") or [])[:1]] == sig
+           for e in entries):
+        return
+    entries.append({"detected": datetime.now(timezone.utc).isoformat(), "backend": "sqlite",
+                    "problem_count": report["problem_count"], "problems": report["problems"],
+                    "head": report["head"], "stamped_head": report["stamped_head"],
+                    "acknowledged": None})
+    try:
+        breaches_path.write_text(json.dumps(entries, indent=1), encoding="utf-8")
+    except OSError:
+        pass
+
+
+class _DbCache(_StreamCache):
+    def __init__(self, db_path: Path, breaches_path: Path):
+        super().__init__(db_path)
+        self.breaches_path = breaches_path
+        self.conn_lock = threading.RLock()
+        self._conn = None
+        self._dv = None                          # data_version the state reflects
+        self._reset_db()
+
+    def _reset_db(self) -> None:
+        self._reset()
+        self._head = (0, _sql.GENESIS_CHAIN)     # (seq, chain) of the last folded record
+        self._atoms: dict = {}
+        self._sets: dict = {}
+        self._max_atom = 0
+        self._max_set = 0
+
+    def conn(self):
+        if self._conn is None:
+            if not self.path.exists():
+                raise Unavailable(f"the ledger database {self.path} is missing")
+            self._conn = _sql.connect(self.path)
+        return self._conn
+
+    def current(self) -> _State:
+        with self.conn_lock:
+            if self._conn is None and not self.path.exists():
+                # no database yet = no records yet (SqlStore refused at construction if an export
+                # says otherwise). Same answer the JSONL cache gives for a missing file.
+                with self._refresh_lock:
+                    self._reset_db()
+                return self.state
+            c = self.conn()
+            if c.execute("PRAGMA data_version").fetchone()[0] == self._dv:
+                return self.state
+            with self._refresh_lock:
+                c.execute("BEGIN")
+                try:
+                    dv = c.execute("PRAGMA data_version").fetchone()[0]
+                    report = _sql.verify(c)
+                    if report["problems"]:
+                        _record_db_breach(self.breaches_path, report)
+                    intact = (not report["problems"] and self._head[0] > 0 and
+                              (c.execute("SELECT chain FROM records WHERE seq = ?",
+                                         (self._head[0],)).fetchone() or [None])[0]
+                              == self._head[1])
+                    if not intact:
+                        self._reset_db()
+                    self._load_tail(c)
+                except BaseException:
+                    self._reset_db()
+                    self._dv = None
+                    raise
+                finally:
+                    c.execute("COMMIT")
+                self._dv = dv
+                return self.state
+
+    def _load_tail(self, c) -> None:
+        """Fold atoms, sets and records past what is already held. Caller holds the locks and a
+        transaction."""
+        for aid, body in c.execute("SELECT id, body FROM atoms WHERE id > ? ORDER BY id",
+                                   (self._max_atom,)).fetchall():
+            self._atoms[aid] = _sql.FrozenDict(json.loads(body))
+            self._max_atom = aid
+        new_sets: dict = {}
+        for (sid,) in c.execute("SELECT id FROM sets WHERE id > ? ORDER BY id",
+                                (self._max_set,)).fetchall():
+            new_sets[sid] = []
+        # streamed, never fetchall(): 6,983,399 member rows on the live data, and materialising
+        # them as tuples first was most of a 997 MB load peak (measured 2026-12-04)
+        for sid, aid in c.execute("SELECT set_id, atom_id FROM set_members WHERE set_id > ? "
+                                  "ORDER BY set_id, ord", (self._max_set,)):
+            new_sets.setdefault(sid, []).append(self._atoms[aid])
+        for sid, members in new_sets.items():
+            self._sets[sid] = _sql.FrozenList(members)
+            self._max_set = max(self._max_set, sid)
+        new = []
+        last = None
+        for seq, body, sid, chain in c.execute(
+                "SELECT seq, body, subject_set, chain FROM records WHERE seq > ? ORDER BY seq",
+                (self._head[0],)).fetchall():
+            try:
+                r = json.loads(body)
+            except json.JSONDecodeError as exc:
+                raise Unavailable(f"ledger database row {seq} is not valid JSON: {exc}") from exc
+            if sid is not None:
+                r["subjects"] = self._sets[sid]
+                r = {k: r[k] for k in sorted(r)}   # key order exactly as the canonical line had it
+            new.append(r)
+            last = (seq, chain)
+        if new:
+            self.state = self._fold(self.state, new)
+            self._head = last
+
+
+class SqlStore(Store):
+    """`Store` over core/sqlstore.py. `path` is still the JSONL path: the sidecars (counters,
+    refusals, breaches) stay beside it, and it is where `export_jsonl` writes the stream."""
+
+    _modified_problem = ("the ledger database does not verify against its own hashes — something "
+                         "changed it other than this server (see verify_integrity)")
+
+    def __init__(self, path, db_path, *, soft_seconds: float = 5.0, hard_seconds: float = 30.0):
+        self.db_path = Path(db_path)
+        path = Path(path)
+        if not self.db_path.exists():
+            # ⛔ FAIL TOWARD NOTICING. A missing database beside a non-empty records.jsonl means
+            # the truth is missing and only an export remains; serving that export (or an empty
+            # ledger) would make every verdict since the export silently vanish.
+            if path.exists() and path.stat().st_size > 0:
+                raise Unavailable(
+                    f"the sqlite backend is selected but {self.db_path} does not exist, while "
+                    f"{path} holds {path.stat().st_size} bytes. Refusing to start empty. Import "
+                    f"it once: python -m core.cli --data {path} db-import")
+            # ⚠ Otherwise it is created by the FIRST APPEND, never here — the JSONL store's
+            # behaviour. Measured 2026-12-04: creating it on construction left a database file
+            # inside the repo's tests/ folder, because a read-only Ledger was pointed at a path
+            # that did not exist. Reading a ledger must never write one.
+        super().__init__(path, soft_seconds=soft_seconds, hard_seconds=hard_seconds)
+
+    def _open_cache(self):
+        return _db_cache_for(self.db_path, self._breaches_path())
+
+    def append(self, record: dict) -> dict:
+        if not record.get("id"):
+            raise UsageError(
+                "record must carry its key before append",
+                "append() through `Ledger.append`, which stamps `id` via `schema.record_key` "
+                "after validating. ⚠ A record reaching the store without a key has bypassed "
+                "validation, so the fix is the call path, never adding an id by hand.")
+        started = time.monotonic()
+        if not self._lock.acquire(timeout=self.hard):
+            raise Unavailable(
+                f"writer lock not acquired within {self.hard:.0f}s — the ledger is wedged, not "
+                f"busy. Not retried: a broken ledger is a true block.")
+        cache = self._cache
+        try:
+            with cache.conn_lock:
+                if cache._conn is None and not self.db_path.exists():
+                    try:
+                        _sql.create(self.db_path)
+                    except UsageError:
+                        pass                         # another process created it first
+                c = cache.conn()
+                remaining = max(0.0, self.hard - (time.monotonic() - started))
+                c.execute(f"PRAGMA busy_timeout={int(remaining * 1000)}")
+                try:
+                    # the cross-process writer lock: SQLite's own, held to COMMIT
+                    c.execute("BEGIN IMMEDIATE")
+                except _sqlite3.OperationalError as exc:
+                    raise Unavailable(
+                        f"database write lock not acquired within {self.hard:.0f}s ({exc}) — "
+                        f"another process (signApprove, or `core.cli`) is wedged mid-append. "
+                        f"Not retried: a broken ledger is a true block.") from exc
+                committed = False
+                try:
+                    waited = time.monotonic() - started
+                    if waited >= self.soft:
+                        self.bump("edge_conditions")
+                        record.setdefault("cost", {})["lock_wait_seconds"] = round(waited, 3)
+                    dv = c.execute("PRAGMA data_version").fetchone()[0]
+                    info = _sql.insert_record(c, record, schema.serialise(record) + "\n")
+                    trusted = dv == cache._dv and tuple(info["prev"]) == tuple(cache._head)
+                    if trusted:
+                        with cache._refresh_lock:
+                            cache._load_tail(c)
+                    c.execute("COMMIT")
+                    committed = True
+                    if not trusted:
+                        cache._dv = None             # verify everything on the next read
+                except BaseException:
+                    if not committed:
+                        try:
+                            c.execute("ROLLBACK")
+                        except _sqlite3.Error:
+                            pass
+                        # the tail fold may have run before a failed COMMIT
+                        with cache._refresh_lock:
+                            cache._reset_db()
+                        cache._dv = None
+                    raise
+        except _sqlite3.Error as exc:
+            raise Unavailable(f"could not append to {self.db_path}: {exc}") from exc
+        finally:
+            self._lock.release()
+        return record
+
+    def verify_integrity(self) -> dict:
+        if not self.db_path.exists():
+            return {"state": "absent", "backend": "sqlite", "sha256": None, "expected": None,
+                    "note": f"no ledger database at {self.db_path}."}
+        cache = self._cache
+        with cache.conn_lock:
+            c = cache.conn()
+            c.execute("BEGIN")
+            try:
+                report = _sql.verify(c)
+            finally:
+                c.execute("COMMIT")
+        if report["problems"]:
+            _record_db_breach(self._breaches_path(), report)
+        open_breaches = [b for b in self.breaches() if not b.get("acknowledged")]
+        out = {"backend": "sqlite", "sha256": report["head"][1], "expected": report["stamped_head"][1],
+               "records": report["records"], "problems": report["problems"],
+               "problem_count": report["problem_count"]}
+        if report["problems"] or open_breaches:
+            out.update(state="MODIFIED", breaches=open_breaches, note=(
+                f"{report['problem_count']} problem(s) now, {len(open_breaches)} unacknowledged "
+                f"breach(es). Something changed the ledger database other than this server. A "
+                f"person reviews it and runs `python -m core.cli integrity-ack --who <name> "
+                f"--reason <why>`, which re-stamps every hash over the content as it now is."))
+        else:
+            out.update(state="matches", note="every stored hash matches its content, the chain "
+                                             "is unbroken, and the stamped head is the last row")
+        return out
+
+    def acknowledge_breaches(self, who: str, reason: str) -> int:
+        """A person accepts the breaches AND the content as it now is: every hash is re-stamped
+        over it, under the write lock, so the edit stops reading as damage. The breach entries
+        stay in the file, acknowledged, never deleted."""
+        if not (who or "").strip() or not (reason or "").strip():
+            return super().acknowledge_breaches(who, reason)     # raises the UsageError
+        cache = self._cache
+        with self._lock, cache.conn_lock:
+            c = cache.conn()
+            c.execute("BEGIN IMMEDIATE")
+            try:
+                if _sql.verify(c)["problems"]:
+                    _sql.restamp(c)
+                c.execute("COMMIT")
+            except BaseException:
+                c.execute("ROLLBACK")
+                raise
+            with cache._refresh_lock:
+                cache._reset_db()                # our own commit does not move data_version
+            cache._dv = None
+        return super().acknowledge_breaches(who, reason)
