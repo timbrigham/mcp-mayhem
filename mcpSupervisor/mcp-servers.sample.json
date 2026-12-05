@@ -58,9 +58,14 @@
           "GITROBOT_DATA": "${McpRoot}\\..\\gitRobot\\data\\git_ops.jsonl",
           "GITROBOT_HOST": "127.0.0.1",
           "GITROBOT_PORT": "8010",
-          "GITROBOT_ACTOR": "mcp"
+          "GITROBOT_ACTOR": "mcp",
+          "GITROBOT_AUDIT_BACKEND": "sqlite"
         }
       },
+      "_backupExport": "2026-12-04: the audit log truth is SQLite (git_ops.jsonl.sqlite3); git_ops.jsonl is an append-only side MIRROR. Before every backup this verifies the whole database and every mirror line and prints the sha256 the committed parts must equal; a failure commits NOTHING.",
+      "backupExport": { "args": ["-m", "core.cli", "audit-db-mirror", "--verify"] },
+      "_sideJob": "The mirror writer, its own process every 2 polls (~1 min). Never part of a server write path.",
+      "sideJob": { "args": ["-m", "core.cli", "audit-db-mirror"], "everyTicks": 2 },
       "requiredEnv": [],
       "identity": {
         "_comment": "cmdlineMatch MUST be unique across servers. Get-McpServerProcess matches on processName + command-line substring ONLY - no working directory, no port - and Stop-McpServer force-kills every machine-wide match. If two Python servers shared a module path they would be indistinguishable, and repairing one would kill the other.",
