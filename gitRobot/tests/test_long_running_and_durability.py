@@ -114,7 +114,7 @@ def test_a_second_preflight_is_refused_while_one_runs(robot, repo):
             time.sleep(0.05)
 
 
-def test_an_interrupted_run_reports_died_not_silence(robot, repo, fake_gate):
+def test_an_interrupted_run_reports_died_not_silence(robot, repo, fake_gate, monkeypatch):
     from core import ledger as ledger_client
     """THE defect. A run killed mid-flight left no trace at all, so it was
     indistinguishable from never having been attempted. It must now be nameable."""
@@ -122,14 +122,17 @@ def test_an_interrupted_run_reports_died_not_silence(robot, repo, fake_gate):
     head = robot.git.head()
     # A start row from a process that is gone, with no outcome row after it —
     # exactly what a supervisor kill leaves behind.
-    robot.audit.append(actor="test", op="preflight", args={}, decision="started",
-                       head=head, branch=robot.git.branch(), tree=robot.git.tree_state(),
-                       detail="pre-push preflight started", run_id="deadrun")
-    records = robot.audit.read()
-    records[-1]["pid"] = 999999                      # a pid that is not this process
-    robot.audit.path.write_text(
-        "\n".join(json.dumps(r, ensure_ascii=False) for r in records) + "\n",
-        encoding="utf-8")
+    # Written AS a process that is not this one (pid 999999). The row is appended, never
+    # rewritten afterwards: the log is append-only on both backends, and on sqlite a rewrite of
+    # the file would not even reach the log.
+    tree = robot.git.tree_state()
+    branch = robot.git.branch()
+    with monkeypatch.context() as m:
+        m.setattr(os, "getpid", lambda: 999999)
+        robot.audit.append(actor="test", op="preflight", args={}, decision="started",
+                           head=head, branch=branch, tree=tree,
+                           detail="pre-push preflight started", run_id="deadrun")
+    assert robot.audit.last_where(run_id="deadrun")["pid"] == 999999
 
     state = robot.preflight_status()
     assert state["state"] == "died"

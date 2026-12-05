@@ -1002,7 +1002,7 @@ class GitRobot:
         # concurrent commits in different worktrees are legitimate and routine. Every row this
         # call writes from here on carries `run_id` EXPLICITLY, so pairing never relies on order.
         args = {"message_file": str(path), "repo": repo_mode, "worktree": worktree}
-        run_id = _refusal_id("commit", f"{path}|{target.head()}|{len(self.audit.read())}")
+        run_id = _refusal_id("commit", f"{path}|{target.head()}|{self.audit.count()}")
         self.audit.append(
             actor=self.actor, op="commit", args=args, decision="started",
             repo=str(getattr(target, "repo", "") or ""), head=target.head(),
@@ -1165,16 +1165,14 @@ class GitRobot:
             return {"state": "running", "run_id": oldest[0],
                     "started_at": oldest[1]["started_at"], "running_count": len(live),
                     "runs": [{"run_id": k, **v} for k, v in sorted(live.items())]}
-        rows = self.audit.read()
-        started = next((r for r in reversed(rows)
-                        if r.get("op") == "commit" and r.get("decision") == "started"), None)
+        started = self.audit.last_where(op="commit", decision="started")
         if started is None:
             last = self.audit.last_where(op="commit")
             return {"state": "concluded" if last else "none",
                     "decision": (last or {}).get("decision"), "ts": (last or {}).get("ts")}
         rid = started.get("run_id")
-        done = next((r for r in reversed(rows) if r.get("op") == "commit"
-                     and r.get("run_id") == rid and r.get("decision") != "started"), None)
+        done = next((r for r in self.audit.rows({"op": "commit", "run_id": rid}, reverse=True)
+                     if r.get("decision") != "started"), None)
         if done:
             return {"state": "concluded", "run_id": rid, "decision": done.get("decision"),
                     "ts": done.get("ts")}
@@ -1307,7 +1305,7 @@ class GitRobot:
                 reason=reason, refusal_class="operational"
             )
 
-        run_id = _refusal_id("preflight", f"{head}|{self.audit.path}|{len(self.audit.read())}")
+        run_id = _refusal_id("preflight", f"{head}|{self.audit.path}|{self.audit.count()}")
         self.audit.append(
             actor=self.actor, op="preflight", args={}, decision="started",
             repo=str(getattr(self.git, "repo", "") or ""),
@@ -1388,8 +1386,8 @@ class GitRobot:
         if started is None:
             return {"state": "none", "head": head}
         run_id = started.get("run_id")
-        for record in reversed(self.audit.read()):
-            if record.get("run_id") == run_id and record.get("decision") in ("allowed", "failed"):
+        for record in self.audit.rows({"run_id": run_id}, reverse=True):
+            if record.get("decision") in ("allowed", "failed"):
                 gates = record.get("gates")
                 # ⛔ THE SURFACE THE CONSUMER ACTUALLY READ WHEN IT CONCLUDED "PASSED 21/21".
                 # A scope note on preflight() and silence here would be the half-applied guard
@@ -1678,7 +1676,7 @@ class GitRobot:
         # The push path did not honour it, and `push` is the only method that took a
         # `repo_mode` and then read `self.git` anyway (checked: every other repo_mode-aware
         # method uses its target).
-        run_id = _refusal_id("push", f"{target.head()}|{branch}|{len(self.audit.read())}")
+        run_id = _refusal_id("push", f"{target.head()}|{branch}|{self.audit.count()}")
         # ⛔⛔ WHICH REPOSITORY, BY URL, NOT BY ALIAS. Added 2026-09-25 after Tim asked the
         # question that opened it: *"origin main should be safe in theory, as long as the URL
         # it means doesn't change."* It is not pinned and nothing verified it — `push` ran
@@ -1866,16 +1864,13 @@ class GitRobot:
         written. So this never says "it did not happen"; it names the remote as the only
         authority and tells the caller to ask it.
         """
-        started = None
-        for record in self.audit.read():
-            if record.get("op") == "push" and record.get("decision") == "started":
-                started = record
+        started = self.audit.last_where(op="push", decision="started")
         if started is None:
             return {"state": "none", "note": "no push has been started from this store."}
 
         run_id = started.get("run_id")
-        for record in self.audit.read():
-            if record.get("run_id") == run_id and record.get("decision") in ("allowed", "failed"):
+        for record in self.audit.rows({"run_id": run_id}):
+            if record.get("decision") in ("allowed", "failed"):
                 return {"state": record["decision"], "run_id": run_id,
                         "branch": started.get("args", {}).get("branch"),
                         # ⚠ From the STARTED row, which is where it was resolved — reading it
@@ -2561,7 +2556,7 @@ class GitRobot:
                 reason=reason, own_run=False, refusal_class="operational")
         try:
             recovered = self._recover_interrupted_merge(args, reason)
-            run_id = _refusal_id("merge", f"{branch}|{self.git.head()}|{len(self.audit.read())}")
+            run_id = _refusal_id("merge", f"{branch}|{self.git.head()}|{self.audit.count()}")
             self.audit.append(
                 actor=self.actor, op="merge", args=args, decision="started",
                 repo=str(getattr(self.git, "repo", "") or ""),
@@ -2609,14 +2604,12 @@ class GitRobot:
 
     def _merge_dangling_started(self) -> Optional[dict]:
         """The LAST merge `started` row, if no other row carries its run_id; else None."""
-        rows = self.audit.read()
-        started = next((r for r in reversed(rows)
-                        if r.get("op") == "merge" and r.get("decision") == "started"), None)
+        started = self.audit.last_where(op="merge", decision="started")
         if started is None or not started.get("run_id"):
             return None
         rid = started["run_id"]
-        concluded = any(r.get("run_id") == rid and r.get("decision") != "started"
-                        for r in rows if r.get("op") == "merge")
+        concluded = any(r.get("decision") != "started"
+                        for r in self.audit.rows({"op": "merge", "run_id": rid}))
         return None if concluded else started
 
     def merge_status(self) -> dict:
@@ -3385,11 +3378,10 @@ class GitRobot:
         """PR numbers THIS server opened in `repo`, from its own audit — the only PRs whose
         body it may rewrite."""
         own = set()
-        for r in self.audit.read():
-            if r.get("op") == "pull_request.open" and r.get("decision") == "allowed":
-                a = r.get("args") or {}
-                if a.get("repo") == repo and isinstance(a.get("number"), int):
-                    own.add(a["number"])
+        for r in self.audit.rows({"op": "pull_request.open", "decision": "allowed"}):
+            a = r.get("args") or {}
+            if a.get("repo") == repo and isinstance(a.get("number"), int):
+                own.add(a["number"])
         return own
 
     def _read_body_file(self, body_file: Optional[str]) -> Path:
@@ -4173,7 +4165,7 @@ class GitRobot:
         cached = self._refusals.get(refusal_id)
         if cached:
             return {"refusal_id": refusal_id, **cached}
-        for record in reversed(self.audit.read()):
+        for record in self.audit.rows({"refusal_key": refusal_id}, reverse=True):
             detail = record.get("detail") or ""
             if detail.startswith(f"[{refusal_id}]"):
                 return {"refusal_id": refusal_id, "op": record["op"],
@@ -4205,15 +4197,14 @@ class GitRobot:
         ⚠ The full record is one flag away, never gone: truncation that cannot be
         undone would trade an unreadable log for a lossy one.
         """
-        records = self.audit.read()
-        if op:
-            records = [r for r in records if r.get("op") == op]
-        if decision:
-            records = [r for r in records if r.get("decision") == decision]
-
-        total = len(records)
-        # ⚠ The MOST RECENT `limit`, because an incident is always at the end.
-        shown = records[-limit:] if limit and limit > 0 else records
+        where = {k: v for k, v in (("op", op), ("decision", decision)) if v}
+        total = self.audit.count(where)
+        # ⚠ The MOST RECENT `limit`, because an incident is always at the end. Fetched newest
+        # first and turned back into log order, so only `limit` rows are ever parsed.
+        if limit and limit > 0:
+            shown = list(reversed(list(self.audit.rows(where, reverse=True, limit=limit))))
+        else:
+            shown = list(self.audit.rows(where))
         if not full:
             shown = [{k: r.get(k) for k in self.SUMMARY_FIELDS if r.get(k) is not None}
                      for r in shown]

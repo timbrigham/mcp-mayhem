@@ -25,6 +25,12 @@ ROW_KEYS = {"ts", "tool", "surface", "session", "client_call_id", "client_call_i
             "outcome", "error_type", "exception", "refusal_id", "versions", "pid"}
 
 
+def _audit_rows(path):
+    """The audit log through its reader, so these run on either backend."""
+    from core.audit import AuditLog
+    return AuditLog(path).read()
+
+
 def _rows(path):
     p = Path(path)
     if not p.exists():
@@ -77,7 +83,7 @@ def test_a_read_writes_a_row_with_the_client_call_id(served):
     assert row["error_type"] is None and row["refusal_id"] is None
     assert row["surface"] == "mcp"
     assert row["ts"].endswith("+00:00")
-    assert not _rows(served.audit), "a read must still write no audit row"
+    assert not _audit_rows(served.audit), "a read must still write no audit row"
 
 
 def test_a_refusal_is_joined_to_its_audit_row_by_client_call_id(served):
@@ -93,7 +99,7 @@ def test_a_refusal_is_joined_to_its_audit_row_by_client_call_id(served):
         ("refused", "refusal", "toolu_REF1"), ("refused", "refusal", "toolu_REF2")], rows
     assert rows[0]["refusal_id"] and rows[0]["refusal_id"] == rows[1]["refusal_id"], \
         "refusal_id is not unique per call, which is why the join uses client_call_id"
-    audit = [r for r in _rows(served.audit) if r["decision"] == "refused"]
+    audit = [r for r in _audit_rows(served.audit) if r["decision"] == "refused"]
     assert [r["client_call_id"] for r in audit] == ["toolu_REF1", "toolu_REF2"], audit
     assert audit[0]["detail"].startswith(f"[{rows[0]['refusal_id']}]")
 
@@ -113,7 +119,7 @@ def test_a_gate_refusal_has_no_refusal_id_but_still_joins(served, repo, fake_gat
     assert (row["tool"], row["client_call_id"]) == ("commit", "toolu_GATE"), row
     assert (row["outcome"], row["error_type"], row["refusal_id"]) == ("refused", "refusal",
                                                                        None), row
-    audit = [r for r in _rows(served.audit) if r["op"] == "commit"]
+    audit = [r for r in _audit_rows(served.audit) if r["op"] == "commit"]
     assert audit and all(r["client_call_id"] == "toolu_GATE" for r in audit), audit
 
 

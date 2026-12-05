@@ -24,7 +24,10 @@ def _row(log: AuditLog, i: int) -> None:
 
 
 def test_no_two_appends_are_in_the_file_at_once(tmp_path, monkeypatch):
+    # ⚠ The FILE backend's property, pinned to it: on sqlite the same exclusion is BEGIN
+    # IMMEDIATE (tests/test_audit_sqlite.py), and the file is the mirror, written by one process.
     path = tmp_path / "git_ops.jsonl"
+    monkeypatch.setenv("GITROBOT_AUDIT_BACKEND", "jsonl")
     real_open = open
     inside = 0
     peak = 0
@@ -85,7 +88,8 @@ def test_concurrent_appends_all_parse(tmp_path):
     for t in threads:
         t.join()
 
-    lines = [l for l in path.read_text(encoding="utf-8").splitlines() if l.strip()]
-    assert len(lines) == n_threads * per          # floor AND exact: nothing lost
-    ids = {json.loads(l)["args"]["i"] for l in lines}
+    # through the reader, so this stress runs against whichever backend the environment names
+    rows = AuditLog(path).read()
+    assert len(rows) == n_threads * per          # floor AND exact: nothing lost
+    ids = {r["args"]["i"] for r in rows}
     assert len(ids) == n_threads * per

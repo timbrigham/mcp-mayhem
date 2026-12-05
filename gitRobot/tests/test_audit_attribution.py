@@ -19,7 +19,11 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def _rows(path):
-    return [json.loads(l) for l in Path(path).read_text(encoding="utf-8").splitlines() if l.strip()]
+    """Through the reader, so these run on whichever backend GITROBOT_AUDIT_BACKEND names."""
+    from core.audit import AuditLog
+    rows = AuditLog(path).read()
+    assert rows, f"no audit rows at {path}"
+    return rows
 
 
 @pytest.fixture(autouse=True)

@@ -198,6 +198,47 @@ identical receipts), the caller's reason, the refusal's *alternative* (so `expla
 a restart), and the writing `pid` (so an interrupted run is detectable). Append-only, same shape as the sibling
 registry's audit sidecar.
 
+### Storage backends: `jsonl` and `sqlite`
+
+`GITROBOT_AUDIT_BACKEND` picks where the log lives.
+
+- **`jsonl`** (the default): the file at `GITROBOT_DATA` is the log.
+- **`sqlite`**: `<GITROBOT_DATA>.sqlite3` is the log, and the server reads and writes only that
+  database. The JSONL file becomes an append-only **mirror** written by a separate process, and
+  nothing ever reads it back into the log.
+
+Why it changed (2026-12-04): every status, history and explain call used to parse the whole
+log. At 96.6 MB and 65,826 rows, each parse cost about 340 MB and 0.6–1 s, and the server's
+private memory had reached 2.7 GB. On SQLite the same lookups take 1–3 ms.
+
+The database stores each line's **exact bytes**, with its sha256 and a hash chain. Triggers
+refuse any UPDATE or DELETE. The lookup columns (`op`, `decision`, `head`, `run_id`, and the
+refusal id parsed from `detail`) are derived from the line, and `audit-db-verify` recomputes
+them. Every answer is still checked against the parsed row, so a wrong column can't produce a
+wrong answer. The code is `mcpcommon/sqlitelog.py`.
+
+Each backend refuses the other's state instead of guessing:
+
+- `jsonl` refuses if the database exists, because writing to the file would bypass the log.
+- `sqlite` refuses if the database is missing and the JSONL file holds history, because
+  starting empty would hide that history.
+
+| command (`python -m core.cli --data <git_ops.jsonl> …`) | what it does |
+|---|---|
+| `audit-db-import` | Builds `<data>.sqlite3` from the JSONL file. Installs it only if exporting it gives back the source byte for byte. CRLF rows and the one blank line in the live log are preserved. |
+| `audit-db-export [--dest F]` | Writes every line to `F` in one atomic replace, each checked against its hash and the chain. |
+| `audit-db-mirror [--verify]` | Appends new rows to the mirror. Each run checks the mirror's size and last line; `--verify` also verifies the whole database and compares every mirror line, then prints the sha256 a backup must carry. It refuses, and changes nothing, if the mirror is not an exact prefix of the database. |
+| `audit-db-verify` | Checks sequence, hashes, chain, lookup columns and head. Exit 1 on any finding. |
+| `audit-db-ack` | **A `#sudo` action.** After a deliberate emergency edit, re-stamps every hash and the head. |
+
+**Rebuilding** the database from the mirror, a backup or an export is `audit-db-import` on that
+file. A test (`test_the_database_rebuilds_from_its_own_mirror`) proves the rebuilt database
+exports the same bytes, reaches the same chain head, and keeps appending on the same chain.
+
+**Emergency edit:** in ONE transaction, drop `lines_no_update` (or `lines_no_delete`), make the
+edit, and recreate the trigger. Then run `audit-db-ack`. Until then, `audit-db-verify` names the
+edited rows, and the mirror keeps the original bytes and refuses to continue past them.
+
 **Refusals are logged too, and so are clean passes.** This comes directly from a
 measured defect: the consumer project's push gate spends real time and real money
 per run and writes no file at all when everything passes, because it only writes
@@ -239,7 +280,8 @@ killed the registry. Never give two supervised servers the same module path.
 | env var | default | purpose |
 |---|---|---|
 | `GITROBOT_REPO` | `C:\Workspace\ZeroParadox` | the one repo this may act on |
-| `GITROBOT_DATA` | `data/git_ops.jsonl` | append-only audit sidecar |
+| `GITROBOT_DATA` | `data/git_ops.jsonl` | the audit log (`jsonl`), or its mirror (`sqlite`) |
+| `GITROBOT_AUDIT_BACKEND` | `jsonl` | `jsonl` or `sqlite`; see *Storage backends* above |
 | `GITROBOT_HOST` / `GITROBOT_PORT` | `127.0.0.1` / `8010` | loopback unless you mean otherwise |
 | `GITROBOT_ACTOR` | `mcp` | actor recorded in the log |
 

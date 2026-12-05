@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 import sys as _sys
@@ -32,7 +33,7 @@ from mcpcommon.vocabulary import REFUSAL_CLASSES as _REFUSAL_CLASSES
 from mcpcommon.appendlog import append_line as _append_line
 from core import callctx as _callctx
 
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 
 def _now_iso() -> str:
@@ -75,9 +76,76 @@ def _refusal_class(decision: str, refusal_class):
 
 
 
+# ⭐⭐ STORAGE BACKENDS, 2026-12-04. Measured that day: the server held 2,735 MB private memory
+# because every status/history/explain call parsed the whole 96.6 MB log into dicts (~340 MB per
+# read; overlapping reads stacked and Python kept the peak). Tim chose to move the log to SQLite,
+# the same route the verdict ledger took that morning (mcpcommon/sqlitelog.py says how it
+# differs). `GITROBOT_AUDIT_BACKEND`:
+#   jsonl   (default) the file at `path` is the log.
+#   sqlite  `<path>.sqlite3` is the log. The file at `path` becomes an append-only MIRROR,
+#           written by `core.cli audit-db-mirror` in its own process, never by this server and
+#           never read back.
+# ⛔ Each mode refuses the other's state rather than guessing: jsonl with a database beside it
+# would write rows the database never sees, and sqlite with no database beside a non-empty file
+# would start an empty history and answer "no refusal with that id" about real ones.
+BACKENDS = ("jsonl", "sqlite")
+
+# The fields the engine looks rows up by. Derived from each line and recomputed by `verify`.
+def _refusal_key(r: dict):
+    d = r.get("detail")
+    if isinstance(d, str) and d.startswith("[") and "]" in d:
+        return d[1:d.index("]")]
+    return None
+
+
+INDEX_COLUMNS = {
+    "op": lambda r: r.get("op"),
+    "decision": lambda r: r.get("decision"),
+    "head": lambda r: r.get("head"),
+    "run_id": lambda r: r.get("run_id"),
+    "refusal_key": _refusal_key,
+}
+# ⚠ ("op",) beside ("op", "decision"): `history(op=...)` orders one op's rows by seq, which the
+# composite index cannot serve without sorting them all (measured 96 ms against 3 ms).
+INDEXES = (("op", "decision"), ("op",), ("run_id",), ("refusal_key",))
+
+
 class AuditLog:
-    def __init__(self, path: str | os.PathLike):
+    def __init__(self, path: str | os.PathLike, *, backend: Optional[str] = None):
         self.path = Path(path)
+        self.backend = backend or os.environ.get("GITROBOT_AUDIT_BACKEND", "jsonl")
+        if self.backend not in BACKENDS:
+            from core.errors import ConfigError
+            raise ConfigError(f"GITROBOT_AUDIT_BACKEND={self.backend!r} is not one of {BACKENDS}")
+        self.db_path = Path(str(self.path) + ".sqlite3")
+        self._log = None
+        if self.backend == "sqlite":
+            from mcpcommon.sqlitelog import SqliteLog
+            self._log = SqliteLog(self.db_path, INDEX_COLUMNS, INDEXES)
+
+    def _state_check(self) -> None:
+        """Refuse a store whose files say the OTHER backend owns it. Checked on every read and
+        write, because the server builds a fresh AuditLog per call and a restart with the wrong
+        environment is exactly the moment this has to fire."""
+        from core.errors import ConfigError
+        if self.backend == "jsonl" and self.db_path.exists():
+            raise ConfigError(
+                f"the audit log is configured as jsonl but {self.db_path} exists: the database is "
+                f"the log, and {self.path} is only its mirror. Writing here would put rows where "
+                f"the database never sees them. Nothing was read or written. Set "
+                f"GITROBOT_AUDIT_BACKEND=sqlite, or (to roll back) export the database to "
+                f"{self.path} and move it aside.")
+        if (self.backend == "sqlite" and not self.db_path.exists()
+                and self.path.exists() and self.path.stat().st_size > 0):
+            raise ConfigError(
+                f"the audit log is configured as sqlite but {self.db_path} does not exist while "
+                f"{self.path} holds history. Starting an empty database would hide that history. "
+                f"Nothing was read or written. Import it first: `python -m core.cli --data "
+                f"{self.path} audit-db-import`, or set GITROBOT_AUDIT_BACKEND=jsonl.")
+
+    def _unavailable(self, exc) -> Exception:
+        from core.errors import AuditUnavailable
+        return AuditUnavailable(str(exc))
 
     def append(
         self,
@@ -174,24 +242,102 @@ class AuditLog:
         # row was lost, and a `}}` fragment made every full read raise. See mcpcommon/appendlog.py.
         # ⚠ New rows end in LF. Rows before 2026-11-11 end in CRLF (text mode on Windows);
         # `read()` strips both.
-        _append_line(self.path, json.dumps(record, ensure_ascii=False) + "\n")
+        line = json.dumps(record, ensure_ascii=False) + "\n"
+        self._state_check()
+        if self._log is not None:
+            from mcpcommon.sqlitelog import LogUnavailable
+            try:
+                self._log.append(line.encode("utf-8"), record)
+            except LogUnavailable as exc:
+                raise self._unavailable(exc) from exc
+        else:
+            _append_line(self.path, line)
         return record
 
-    def read(self, limit: Optional[int] = None) -> list[dict]:
+    # -- reading -----------------------------------------------------------------------------------
+    #
+    # ⛔ NEVER LOAD THE WHOLE LOG TO ANSWER A QUESTION ABOUT A FEW ROWS. Every reader below asks
+    # for the rows it needs, filtered by `where` (field -> value, exact equality). On sqlite the
+    # indexed fields are pushed into the query and every row is still re-checked here in Python,
+    # so the index narrows and the record decides. On jsonl the file is streamed and only matches
+    # are kept.
+
+    def rows(self, where: Optional[dict] = None, *, reverse: bool = False,
+             limit: Optional[int] = None) -> Iterator[dict]:
+        """Matching records in log order (newest first with `reverse`), at most `limit`."""
+        where = dict(where or {})
+        self._state_check()
+
+        # ⚠ A DERIVED key (`refusal_key`) is not a field on the record, so it is compared through
+        # its extractor. Measured 2026-12-04: comparing `r.get("refusal_key")` matched nothing on
+        # either backend, `explain` lost every persisted refusal, and the parity test passed
+        # because both sides answered `[]`.
+        def ok(r):
+            return all((INDEX_COLUMNS[k](r) if k in INDEX_COLUMNS else r.get(k)) == v
+                       for k, v in where.items())
+
+        if self._log is not None:
+            from mcpcommon.sqlitelog import LogUnavailable
+            indexed = {k: v for k, v in where.items() if k in INDEX_COLUMNS}
+            pushed = limit if len(indexed) == len(where) else None
+            n = 0
+            try:
+                for raw in self._log.select(indexed, reverse=reverse, limit=pushed):
+                    r = json.loads(raw)
+                    if ok(r):
+                        yield r
+                        n += 1
+                        if limit and n >= limit:
+                            return
+            except LogUnavailable as exc:
+                raise self._unavailable(exc) from exc
+            return
         if not self.path.exists():
-            return []
-        records: list[dict] = []
+            return
+        if reverse:
+            keep: deque = deque(maxlen=limit or None)
+            for r in self._stream():
+                if ok(r):
+                    keep.append(r)
+            yield from reversed(keep)
+            return
+        n = 0
+        for r in self._stream():
+            if ok(r):
+                yield r
+                n += 1
+                if limit and n >= limit:
+                    return
+
+    def _stream(self) -> Iterator[dict]:
         with open(self.path, "r", encoding="utf-8") as fh:
             for line in fh:
                 line = line.strip()
                 if line:
-                    records.append(json.loads(line))
-        return records[-limit:] if limit else records
+                    yield json.loads(line)
+
+    def count(self, where: Optional[dict] = None) -> int:
+        """How many records match. ⚠ The refusal ids of commit, preflight, push and merge are
+        built from `count()` with no filter, so it must equal what `len(read())` always gave:
+        non-blank rows only."""
+        where = dict(where or {})
+        if self._log is not None and all(k in INDEX_COLUMNS for k in where):
+            self._state_check()
+            from mcpcommon.sqlitelog import LogUnavailable
+            try:
+                return self._log.count(where)
+            except LogUnavailable as exc:
+                raise self._unavailable(exc) from exc
+        return sum(1 for _ in self.rows(where))
+
+    def read(self, limit: Optional[int] = None) -> list[dict]:
+        """Every record, or the most recent `limit`, oldest first. ⚠ Loads them all into memory:
+        for tests and small logs. Server paths use `rows`, `last_where` and `count`."""
+        if limit:
+            return list(reversed(list(self.rows(reverse=True, limit=limit))))
+        return list(self.rows())
 
     def last_where(self, **match: Any) -> Optional[dict]:
         """The most recent record matching every given field. Used by the push
         gate to find a passing preflight for the current HEAD."""
-        for record in reversed(self.read()):
-            if all(record.get(k) == v for k, v in match.items()):
-                return record
-        return None
+        return next(self.rows(match, reverse=True, limit=1), None)

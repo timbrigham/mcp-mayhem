@@ -90,6 +90,14 @@ class ConfigError(GitRobotError):
     error_type = _kind("config")
 
 
+class AuditUnavailable(GitRobotError):
+    """The audit log could not be read or written: its database is locked past the timeout,
+    fails verification, or its mirror no longer agrees. Retryable when it is a lock; a
+    verification failure persists until someone looks, which is the point."""
+
+    error_type = _kind("unavailable")
+
+
 class UsageError(GitRobotError):
     """Malformed arguments — an unknown read op, an empty path list, and so on."""
 

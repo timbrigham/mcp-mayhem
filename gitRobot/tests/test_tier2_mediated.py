@@ -337,8 +337,8 @@ def test_every_audit_row_names_the_repository_it_touched(robot, repo, tmp_path):
     # ⚠ A Tier 3 read writes NO audit row by design, so the probe must be a MEDIATED op.
     (repo / "audited.txt").write_text("x", encoding="utf-8")
     robot.stage(["audited.txt"])
-    rows = [json.loads(l) for l in
-            (tmp_path / "git_ops.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+    from core.audit import AuditLog
+    rows = AuditLog(tmp_path / "git_ops.jsonl").read()
     assert rows, "the fixture must have produced at least one audited row"
     for r in rows:
         assert r.get("repo"), f"audit row names no repository: {r.get('op')}"

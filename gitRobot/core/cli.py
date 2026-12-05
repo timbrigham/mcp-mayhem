@@ -84,6 +84,65 @@ def cmd_history(args) -> int:
     return 0
 
 
+# -- the SQLite audit log (GITROBOT_AUDIT_BACKEND=sqlite); see core/audit.py and
+#    mcpcommon/sqlitelog.py. These do not build a GitRobot, so they never need the repository.
+
+def _sqlite_log(args):
+    from core.audit import INDEX_COLUMNS, INDEXES
+    from mcpcommon.sqlitelog import SqliteLog
+    return SqliteLog(str(args.data) + ".sqlite3", INDEX_COLUMNS, INDEXES)
+
+
+def _log_call(fn):
+    from core.errors import AuditUnavailable
+    from mcpcommon.sqlitelog import LogUnavailable, LogUsage
+    try:
+        return fn()
+    except LogUsage as exc:
+        raise UsageError(str(exc)) from exc
+    except LogUnavailable as exc:
+        raise AuditUnavailable(str(exc)) from exc
+
+
+def cmd_audit_db_import(args) -> int:
+    log = _sqlite_log(args)
+    _emit(_log_call(lambda: log.import_jsonl(args.data)))
+    return 0
+
+
+def cmd_audit_db_export(args) -> int:
+    log = _sqlite_log(args)
+    _emit(_log_call(lambda: log.export(args.dest or args.data)))
+    return 0
+
+
+def cmd_audit_db_mirror(args) -> int:
+    """Append new rows to the side mirror (default --data). With --verify, the whole database is
+    verified and every mirror line compared, and the printed sha256 is what a backup must carry."""
+    log = _sqlite_log(args)
+    _emit(_log_call(lambda: log.mirror(args.dest or args.data, verify=args.verify)))
+    return 0
+
+
+def cmd_audit_db_verify(args) -> int:
+    """Structural verification, read-only. Exit 1 when anything does not verify."""
+    log = _sqlite_log(args)
+    if not log.db_path.exists():
+        raise UsageError(f"no audit database at {log.db_path}; create it with "
+                         f"`python -m core.cli --data {args.data} audit-db-import`")
+    report = _log_call(log.verify)
+    _emit(report)
+    return 1 if report["problems"] else 0
+
+
+def cmd_audit_db_ack(args) -> int:
+    """After a deliberate emergency edit (a #sudo action): re-stamp every hash and the head from
+    the bytes as they now stand."""
+    log = _sqlite_log(args)
+    _emit(_log_call(log.restamp))
+    return 0
+
+
 def cmd_fetch(args) -> int:
     _emit(_robot(args).fetch(prune=args.prune, reason=args.reason,
                              repo_mode=args.repo_mode)); return 0
@@ -215,6 +274,22 @@ def build_parser() -> argparse.ArgumentParser:
     h = sub.add_parser("history", help="the append-only operation log")
     h.add_argument("--limit", type=int, default=20)
     h.set_defaults(func=cmd_history)
+
+    sub.add_parser("audit-db-import", help="build <data>.sqlite3 from --data; installed only if "
+                   "its export is byte-identical").set_defaults(func=cmd_audit_db_import)
+    ax = sub.add_parser("audit-db-export", help="export the audit database to JSONL, every line "
+                        "checked")
+    ax.add_argument("--dest", default=None, help="default: --data")
+    ax.set_defaults(func=cmd_audit_db_export)
+    am = sub.add_parser("audit-db-mirror", help="append new rows to the side mirror (default: "
+                        "--data); --verify checks everything and prints the sha256")
+    am.add_argument("--dest", default=None)
+    am.add_argument("--verify", action="store_true")
+    am.set_defaults(func=cmd_audit_db_mirror)
+    sub.add_parser("audit-db-verify", help="structural verification of the audit database (exit "
+                   "1 on any problem)").set_defaults(func=cmd_audit_db_verify)
+    sub.add_parser("audit-db-ack", help="#sudo: re-stamp hashes after a deliberate emergency "
+                   "edit").set_defaults(func=cmd_audit_db_ack)
 
     return p
 
