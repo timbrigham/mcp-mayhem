@@ -14,6 +14,10 @@ $ErrorActionPreference = 'Stop'
 $script:McpRoot     = $PSScriptRoot
 $script:ManifestPath = Join-Path $PSScriptRoot 'mcp-servers.json'
 $script:LogDir      = Join-Path $PSScriptRoot 'logs'
+# MCP_SUPERVISOR_LOGDIR: tests only. Measured 2026-12-04: the backup tests' deliberate failures
+# ("export before backup failed - NOTHING committed") landed in the REAL supervisor.log as ERROR
+# lines indistinguishable from production failures. tests/conftest.py sets this for every test.
+if ($env:MCP_SUPERVISOR_LOGDIR) { $script:LogDir = $env:MCP_SUPERVISOR_LOGDIR }
 $script:SupervisorLog = Join-Path $script:LogDir 'supervisor.log'
 
 # ---------------------------------------------------------------------------
