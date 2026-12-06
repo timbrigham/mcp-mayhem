@@ -83,7 +83,12 @@ must not call say() to read your own reply aloud (it would be read twice).
 
 These tools are the remote control, for when the user asks: status(), stop(), pause(),
 resume(), skip() (next paragraph), repeat_last(), say(text) (read given text), and
-configure(voice=, speed=, enabled=). A new reply always cuts off the one playing.""",
+configure(voice=, speed=, enabled=). A new reply always cuts off the one playing.
+
+PRONUNCIATION: when the user says a word is read wrongly, call pronounce(term, say_as) with
+a phonetic respelling ('koh-KOH-roh'). Matching is case-sensitive and whole-word.
+Check `heard_as` in the result: if it is not the respelling, an earlier rule ate the term.
+pronunciations() lists them; unpronounce(term) removes one.""",
     host=HOST,
     port=int(os.environ.get("VOICEROBOT_PORT", "8017")),
 )

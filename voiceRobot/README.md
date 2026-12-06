@@ -32,12 +32,23 @@ become short cues ("a file path", "a link", "a hash", "an id"). Markdown syntax 
 links are read as their text, and tables are read row by row. Symbols are spelled out from
 `config/substitutions.json`. A local overlay at
 `%LOCALAPPDATA%\voiceRobot\substitutions.local.json` is merged over it, key by key; use it
-for private terms.
+for private terms. Edit the overlay with the pronunciation tools rather than by hand.
+
+Matching is case-sensitive. A term that starts and ends with a letter or digit matches whole
+words only, so `ZP` leaves `ZPLEDGER` alone. A symbol matches anywhere.
 
 ## Controls (MCP at http://127.0.0.1:8017/mcp)
 
-`status`, `stop`, `pause`, `resume`, `skip` (next paragraph), `repeat_last`, `say(text)`, and
-`configure(voice, speed, enabled)`. `configure` persists its changes to
+`status`, `stop`, `pause`, `resume`, `skip` (next paragraph), `repeat_last`, `say(text)`,
+`configure(voice, speed, enabled)`, and the pronunciation tools:
+
+- `pronounce(term, say_as)` teaches a term and speaks the result. It also returns `heard_as`,
+  which is what the cleaner actually makes of the term. If `heard_as` differs from your
+  `say_as`, an earlier rule (path, hash, link) is consuming the term first.
+- `unpronounce(term)` forgets a taught term and restores any default.
+- `pronunciations()` lists the local and default tables.
+
+`configure` persists its changes to
 `%LOCALAPPDATA%\voiceRobot\settings.json`. The MCP server is the remote control, not the
 trigger. Using a tool as the trigger would make the model re-send every reply as an argument,
 and the reply would be lost whenever the model forgot to make the call.
