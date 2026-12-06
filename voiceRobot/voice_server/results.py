@@ -44,6 +44,23 @@ class SayResult(Result, total=False):
     cleaned: list[str]
 
 
+class PronounceResult(Result, total=False):
+    term: str
+    say_as: Optional[str]
+    previous: Optional[str]
+    default: Optional[str]
+    heard_as: str
+    previewed: bool
+    saved_to: str
+
+
+class PronunciationsResult(Result, total=False):
+    local: dict[str, str]
+    default: dict[str, str]
+    local_path: str
+    problems: list[str]
+
+
 class ConfigureResult(Result, total=False):
     voice: str
     speed: float

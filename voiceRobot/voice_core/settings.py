@@ -68,14 +68,51 @@ def save_settings(s: Settings, path: Optional[Path] = None) -> None:
     os.replace(tmp, path)
 
 
-def load_substitutions(default: Optional[Path] = None,
-                       local: Optional[Path] = None) -> tuple[dict, list[str]]:
+def local_substitutions_path() -> Path:
+    return LOCAL / "substitutions.local.json"
+
+
+def set_local_substitution(term: str, spoken: Optional[str],
+                           path: Optional[Path] = None) -> tuple[Optional[str], Path]:
+    """Set (spoken is a string) or remove (spoken is None) one term in the LOCAL overlay.
+    Returns (previous local value, path). Written atomically.
+
+    ⚠ A malformed overlay is REFUSED here rather than overwritten: rewriting it would silently
+    discard every pronunciation the person had taught, which is the costly direction."""
+    path = path or local_substitutions_path()
+    data = _read_json(path) if path.exists() else {}
+    previous = data.get(term)
+    if spoken is None:
+        data.pop(term, None)
+    else:
+        data[term] = spoken
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_bytes((json.dumps(dict(sorted(data.items())), indent=2, ensure_ascii=False)
+                     + "\n").encode("utf-8"))
+    os.replace(tmp, path)
+    return previous, path
+
+
+def load_default_substitutions() -> tuple[dict, list[str]]:
+    """The public table alone, without the local overlay."""
+    return load_substitutions(include_local=False)
+
+
+def read_local_substitutions(path: Optional[Path] = None) -> dict:
+    path = path or local_substitutions_path()
+    return _read_json(path) if path.exists() else {}
+
+
+def load_substitutions(default: Optional[Path] = None, local: Optional[Path] = None,
+                       include_local: bool = True) -> tuple[dict, list[str]]:
     """Merged table plus a list of problems (a missing local overlay is not a problem)."""
     default = default or DEFAULT_SUBS
-    local = local or LOCAL / "substitutions.local.json"
+    local = local or local_substitutions_path()
     table: dict = {}
     problems: list[str] = []
-    for path, required in ((default, True), (local, False)):
+    sources = [(default, True)] + ([(local, False)] if include_local else [])
+    for path, required in sources:
         if not path.exists():
             if required:
                 problems.append("missing: %s" % path)

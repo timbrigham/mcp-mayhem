@@ -93,11 +93,24 @@ def _table_row(line: str) -> str:
 
 
 def apply_substitutions(text: str, table: Mapping[str, str]) -> str:
-    """Literal replacements, longest key first, so `ε₀` wins over `ε`."""
+    """Replacements, longest key first, so `ε₀` wins over `ε`. Case-sensitive.
+
+    ⚠ A key that starts AND ends with a word character matches WHOLE WORDS ONLY. Added
+    2026-12-06 with the pronounce() tool: a taught term like `ZP` would otherwise rewrite the
+    inside of `ZPLEDGER`, and the default table's `MCP` the inside of `MCPs`. Symbol keys
+    (`→`, `ε₀`, `e.g.`) stay literal, because they have no word edge to anchor on."""
     for key in sorted(table, key=len, reverse=True):
-        if key:
-            text = text.replace(key, " %s " % table[key] if table[key] else " ")
+        if not key:
+            continue
+        spoken = " %s " % table[key] if table[key] else " "
+        if _WORDY.match(key[0]) and _WORDY.match(key[-1]):
+            text = re.sub(r"(?<!\w)%s(?!\w)" % re.escape(key), lambda _m: spoken, text)
+        else:
+            text = text.replace(key, spoken)
     return text
+
+
+_WORDY = re.compile(r"\w")
 
 
 def clean_for_speech(text: str, substitutions: Optional[Mapping[str, str]] = None,

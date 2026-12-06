@@ -96,3 +96,16 @@ def test_sentences_split_for_latency():
 def test_default_table_loads_clean():
     table, problems = load_substitutions()
     assert problems == [] and len(table) > 40 and "_comment" not in table
+
+
+def test_word_terms_match_whole_words_only_and_symbols_anywhere():
+    from voice_core.clean import apply_substitutions
+    table = {"ZP": "zee pee", "→": "to"}
+    out = apply_substitutions("ZP and ZPLEDGER and aZP and ZP. a→b", table)
+    assert out.count("zee pee") == 2 and "ZPLEDGER" in out and "aZP" in out
+    assert "a to b" in out
+
+
+def test_default_mcp_no_longer_rewrites_inside_a_longer_word():
+    s = one("MCP servers and MCPs.")
+    assert "M C P servers" in s and "MCPs" in s

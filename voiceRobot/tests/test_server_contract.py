@@ -46,7 +46,7 @@ def _tools():
 
 def test_the_tool_set():
     assert set(_tools()) == {"status", "stop", "pause", "resume", "skip", "repeat_last", "say",
-                             "configure"}
+                             "configure", "pronounce", "unpronounce", "pronunciations"}
 
 
 def test_every_tool_is_titled_annotated_closed_world_and_typed():
@@ -56,7 +56,7 @@ def test_every_tool_is_titled_annotated_closed_world_and_typed():
         assert a is not None and None not in (a.readOnlyHint, a.destructiveHint,
                                               a.idempotentHint, a.openWorldHint), name
         assert a.destructiveHint is False and a.openWorldHint is False, name
-        assert a.readOnlyHint is (name == "status"), name
+        assert a.readOnlyHint is (name in ("status", "pronunciations")), name
         assert t.outputSchema and "ok" in t.outputSchema.get("required", []), name
 
 
@@ -130,3 +130,44 @@ def test_call_log_is_forced_off_in_main():
     body = src.split("def main()", 1)[1]
     assert 'os.environ["ZPLOG_ENABLED"] = "0"' in body
     assert body.index("ZPLOG_ENABLED") < body.index("_serve_with_call_log")
+
+
+def test_pronounce_teaches_persists_previews_and_unpronounce_forgets(live, tmp_path):
+    out = srv.pronounce("Kokoro", "koh-KOH-roh", preview=True)
+    assert out["ok"] and out["previous"] is None and out["previewed"] is True
+    assert out["heard_as"] == "koh-KOH-roh." and out["saved_to"].startswith(str(tmp_path))
+    assert srv.say("Kokoro loads once.")["cleaned"] == ["koh-KOH-roh loads once."]
+    assert srv.pronunciations()["local"] == {"Kokoro": "koh-KOH-roh"}
+    again = srv.pronounce("Kokoro", "kokoro", preview=False)
+    assert again["previous"] == "koh-KOH-roh" and again["previewed"] is False
+    gone = srv.unpronounce("Kokoro")
+    assert gone["ok"] and gone["previous"] == "kokoro"
+    assert srv.say("Kokoro.")["cleaned"] == ["Kokoro."]
+    assert srv.unpronounce("Kokoro")["error_type"] == "usage"
+
+
+def test_pronounce_overrides_a_default_and_forgetting_restores_it(live):
+    out = srv.pronounce("UTC", "universal time", preview=False)
+    assert out["default"] == "U T C" and out["heard_as"] == "universal time."
+    assert srv.unpronounce("UTC")["heard_as"] == "U T C."
+
+
+def test_heard_as_exposes_a_term_an_earlier_rule_consumes(live):
+    out = srv.pronounce("dae5768", "the old commit", preview=False)
+    assert out["ok"] and out["heard_as"] == "a hash."
+
+
+def test_pronounce_validates(live):
+    assert srv.pronounce("", "x")["error_type"] == "validation"
+    assert srv.pronounce("_comment", "x")["error_type"] == "validation"
+    assert srv.pronounce("a\nb", "x")["error_type"] == "validation"
+    assert srv.pronounce("ok", "x" * 300)["error_type"] == "validation"
+
+
+def test_a_malformed_overlay_is_refused_not_overwritten(live, tmp_path):
+    bad = tmp_path / "substitutions.local.json"
+    bad.write_bytes(b"{ not json")
+    out = srv.pronounce("X1", "ex one", preview=False)
+    assert out["error_type"] == "config" and out["satisfied_when"]
+    assert bad.read_bytes() == b"{ not json"
+    assert srv.pronunciations()["problems"]

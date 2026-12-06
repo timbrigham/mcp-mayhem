@@ -51,7 +51,8 @@ from mcpcommon.iserror import install as _install_is_error, install_resource_cla
 from voice_core import settings as cfg  # noqa: E402
 from voice_core.clean import clean_for_speech  # noqa: E402
 from voice_core.player import Player, SoundDeviceSink, kokoro_backend  # noqa: E402
-from voice_server.results import ConfigureResult, ControlResult, SayResult, StatusResult  # noqa: E402
+from voice_server.results import (ConfigureResult, ControlResult, PronounceResult,  # noqa: E402
+                                  PronunciationsResult, SayResult, StatusResult)
 
 HERE = Path(__file__).resolve().parents[1]
 _MODELS = cfg.LOCAL / "models"
@@ -301,6 +302,109 @@ def configure(voice: Optional[str] = None, speed: Optional[float] = None,
         cfg.save_settings(s)
         return {"voice": s.voice, "speed": s.speed, "enabled": s.enabled,
                 "saved_to": str(cfg.LOCAL / "settings.json")}
+    return _guard(run)
+
+
+MAX_TERM = 100
+MAX_SAY_AS = 200
+
+
+def _check_term(term: str) -> str:
+    t = term.strip()
+    if not t or len(t) > MAX_TERM or "\n" in t or t.startswith("_"):
+        raise VoiceError("validation", "term %r is not usable" % term,
+                         "term is 1-%d characters on one line and does not start with '_'"
+                         % MAX_TERM)
+    return t
+
+
+def _heard_as(term: str) -> str:
+    """What the cleaner now makes of the bare term: the honest preview. It exposes the case
+    where an earlier rule (path, hash, URL) eats the term before the table is consulted."""
+    return " ".join(clean_for_speech(term, S.subs, S.settings.cues))
+
+
+@mcp.tool(title="Teach a pronunciation",
+          annotations=ToolAnnotations(title="Teach a pronunciation", **_CTRL))
+def pronounce(term: str, say_as: str, preview: bool = True) -> PronounceResult:
+    """Teach how `term` is spoken: every later reply says `say_as` wherever `term` appears.
+    Saved to the LOCAL overlay (%LOCALAPPDATA%\\voiceRobot\\substitutions.local.json, never the
+    repo), so private names are fine. Overrides the default table for the same term.
+
+    Matching is CASE-SENSITIVE. A term that starts and ends with a letter or digit matches
+    whole words only ('ZP' does not touch 'ZPLEDGER'); a symbol matches anywhere. Teach each
+    casing you need ('Kokoro' and 'kokoro' are two terms).
+
+    Write `say_as` as you would spell it for a person: 'zee pee', 'koh-KOH-roh', 'Lean four'.
+    An empty `say_as` makes the term silent.
+
+    `preview` (default true) speaks the result now, cutting off anything playing. `heard_as` is
+    what the cleaner makes of the bare term after the change: if it is NOT your `say_as`, an
+    earlier rule (path, hash, link) consumes the term before pronunciations apply."""
+    def run():
+        t = _check_term(term)
+        if len(say_as) > MAX_SAY_AS or "\n" in say_as:
+            raise VoiceError("validation", "say_as is not usable",
+                             "say_as is at most %d characters on one line" % MAX_SAY_AS)
+        default_table, _ = cfg.load_default_substitutions()
+        try:
+            previous, path = cfg.set_local_substitution(t, say_as.strip())
+        except (OSError, ValueError) as exc:
+            raise VoiceError("config", "the local pronunciation file could not be updated: %s"
+                             % exc, "%s is valid JSON (an object) and writable; fix or delete it"
+                             % cfg.local_substitutions_path())
+        reload_config()
+        heard = _heard_as(t)
+        previewed = False
+        if preview and S.player is not None and S.settings.enabled and heard:
+            S.player.speak([heard], "pronounce", remember=False)
+            previewed = True
+        return {"term": t, "say_as": say_as.strip(), "previous": previous,
+                "default": default_table.get(t), "heard_as": heard, "previewed": previewed,
+                "saved_to": str(path)}
+    return _guard(run)
+
+
+@mcp.tool(title="Forget a pronunciation",
+          annotations=ToolAnnotations(title="Forget a pronunciation", **_CTRL))
+def unpronounce(term: str) -> PronounceResult:
+    """Remove a taught pronunciation from the local overlay. If the default table also has the
+    term, its default (`default`) applies again. A term that only the default table holds cannot
+    be removed; override it with pronounce() instead."""
+    def run():
+        t = _check_term(term)
+        try:
+            local = cfg.read_local_substitutions()
+        except (OSError, ValueError) as exc:
+            raise VoiceError("config", "the local pronunciation file is unreadable: %s" % exc,
+                             "%s is valid JSON (an object); fix or delete it"
+                             % cfg.local_substitutions_path())
+        if t not in local:
+            raise VoiceError("usage", "%r is not a taught pronunciation" % t,
+                             "term is one of pronunciations().local (case-sensitive)")
+        previous, path = cfg.set_local_substitution(t, None)
+        reload_config()
+        default_table, _ = cfg.load_default_substitutions()
+        return {"term": t, "say_as": None, "previous": previous, "default": default_table.get(t),
+                "heard_as": _heard_as(t), "previewed": False, "saved_to": str(path)}
+    return _guard(run)
+
+
+@mcp.tool(title="List pronunciations",
+          annotations=ToolAnnotations(title="List pronunciations", **_READ))
+def pronunciations() -> PronunciationsResult:
+    """Every pronunciation in force: `local` (taught with pronounce(), wins on conflict) and
+    `default` (the public table shipped with the service). Problems reading either file are
+    listed in `problems`, and the service keeps running on what it could read."""
+    def run():
+        default_table, problems = cfg.load_default_substitutions()
+        try:
+            local = {k: v for k, v in cfg.read_local_substitutions().items()
+                     if not k.startswith("_")}
+        except (OSError, ValueError) as exc:
+            local, problems = {}, problems + [str(exc)]
+        return {"local": local, "default": default_table, "problems": problems,
+                "local_path": str(cfg.local_substitutions_path())}
     return _guard(run)
 
 
