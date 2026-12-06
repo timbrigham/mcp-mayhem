@@ -259,6 +259,34 @@
         "processName": "python*.exe",
         "cmdlineMatch": "notes_server.server"
       }
+    },
+    {
+      "_comment": "voiceRobot: local text-to-speech read-back of Claude Code replies (Kokoro). Runs from its OWN venv (kokoro-onnx, sounddevice, mcp; pinned in voiceRobot/requirements.lock), so `exe` is that venv's python. Model files stay outside any git work tree. Two doors on one port: POST /speak for the user-settings Stop hook, /mcp for the controls. Loopback only; the server refuses anything else. A venv python is a launcher plus a child, so two processes match the identity: that is expected.",
+      "name": "voiceRobot",
+      "host": "127.0.0.1",
+      "port": 8017,
+      "healthPath": "/mcp",
+      "kind": "process",
+      "start": {
+        "exe": "C:\\path\\to\\voice-venv\\Scripts\\python.exe",
+        "args": [
+          "-m",
+          "voice_server.server"
+        ],
+        "workingDir": "${McpRoot}\\..\\voiceRobot",
+        "env": {
+          "PYTHONPATH": "${McpRoot}\\..\\voiceRobot",
+          "VOICEROBOT_HOST": "127.0.0.1",
+          "VOICEROBOT_PORT": "8017",
+          "VOICEROBOT_MODEL": "C:\\path\\to\\models\\kokoro-v1.0.onnx"
+        }
+      },
+      "requiredEnv": [],
+      "identity": {
+        "_comment": "cmdlineMatch MUST be unique across servers: 'voice_server.server' neither contains nor is contained in any other entry's match.",
+        "processName": "python*.exe",
+        "cmdlineMatch": "voice_server.server"
+      }
     }
   ]
 }
