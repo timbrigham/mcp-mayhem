@@ -163,7 +163,11 @@ def test_branch_delete_requires_a_reason(robot, repo):
 
 # -- tags: create only ---------------------------------------------------------
 
-def test_tag_create_makes_an_annotated_tag(robot, repo):
+def test_tag_create_makes_an_annotated_tag(robot, repo, monkeypatch):
+    # the freeze guard reads `policy`; a bar with no active pin exemption lets the tag through
+    from core import engine as engine_mod
+    monkeypatch.setattr(engine_mod.ledger_client, "call",
+                        lambda tool, args: {"bar": {}} if tool == "policy" else {})
     assert robot.tag_create("v0.1", reason="first cut")["decision"] == "allowed"
     assert "v0.1" in robot.read("tag", ["--list"])["output"]
 

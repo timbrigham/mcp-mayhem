@@ -26,7 +26,12 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-os.environ.setdefault("ZPLEDGER_CONFIG", r"C:\Workspace\ZeroParadox\tools\verify")
+# ⚠ Only where that directory exists. Measured 2026-12-14: on a CI runner it does not, so the
+# ledger raised ConfigError (error_type "config", not "validation") and, because this sets the
+# variable for the whole pytest PROCESS, the can-push CLI spawned by test_tip_green_bar failed too.
+# Without it the ledger's own config/*.sample.json is used, which is what a fresh clone has.
+if Path(r"C:\Workspace\ZeroParadox\tools\verify").is_dir():
+    os.environ.setdefault("ZPLEDGER_CONFIG", r"C:\Workspace\ZeroParadox\tools\verify")
 
 from ledger_server.server import mcp  # noqa: E402
 

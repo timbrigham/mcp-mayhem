@@ -69,7 +69,7 @@ def test_an_unknown_action_refuses_rather_than_reporting_nothing(robot):
         robot.requirements("shove")
 
 
-def test_it_actually_names_the_excluded_types(robot):
+def test_it_actually_names_the_excluded_types(robot, monkeypatch):
     """⚠⚠ THE TEST THAT WAS MISSING, AND ITS ABSENCE HID A FAIL-OPEN. The first version called
     a ledger function that does not exist and swallowed the AttributeError, so
     `registered_not_admitted` returned `[]` — reading as "nothing is excluded" when it meant
@@ -78,6 +78,14 @@ def test_it_actually_names_the_excluded_types(robot):
     That is the whole failure this tool exists to prevent, committed inside the tool. `rely` is
     the type the confusion turned on, so it is named explicitly — asserting merely "non-empty"
     would pass on a list that happened to contain something else."""
+    # The registry is served by the ledger; give it one, so the test checks this tool's
+    # arithmetic rather than whatever the live ledger on this machine happens to hold.
+    # (Until 2026-12-14 it read the REAL ledger, and failed on a CI runner with none.)
+    from core import ledger as lc
+    admitted = set(lc.admission_for("push"))
+    assert "rely" not in admitted, "the fixture assumes push does not admit `rely`"
+    monkeypatch.setattr(lc, "call", lambda tool, args:
+                        {"types": sorted(admitted | {"rely"})} if tool == "requirements" else {})
     out = robot.requirements("push")
     assert out["registry_unreadable"] is None, out["registry_unreadable"]
     assert "rely" in out["registered_not_admitted"]

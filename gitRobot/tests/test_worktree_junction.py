@@ -66,6 +66,11 @@ def test_islink_is_not_a_safe_guard_for_junctions(tmp_path):
 
 # -- ⛔⛔ the one that matters: git's deletion, not CPython's -------------------
 
+@pytest.mark.skipif(
+    bool(os.environ.get("GITHUB_ACTIONS")),
+    reason="a canary for THIS machine's git (2.45.1 follows junctions on remove). Measured "
+           "2026-12-14: the GitHub Windows runner's newer git does not, so the canary fired "
+           "there. The guard in engine.worktree(remove) stays; it is harmless where git is safe.")
 def test_git_worktree_remove_would_follow_a_junction(tmp_path):
     """⛔⛔ THE MEASUREMENT THAT MADE THE GUARD NECESSARY, PINNED AS A FACT ABOUT GIT.
 

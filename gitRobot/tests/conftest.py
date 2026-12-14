@@ -108,6 +108,11 @@ def _never_a_live_ledger(monkeypatch):
     # ⚠ AND `owed`, since merge() started asking it 2026-10-03. Every merge test would otherwise
     # price its fixture against the REAL ZeroParadox ledger on :8011.
     monkeypatch.setattr(ledger_client, "owed", refuse)
+    # ⛔ AND `call`, the generic route. Measured 2026-12-14 by the first GitHub Actions run:
+    # `tag_create` reads `policy` and `requirements` reads the registry through `call`, so two
+    # tests passed on this machine ONLY because the real ledger on :8011 answered. On a runner
+    # with no ledger both failed. Stubbing three named functions left the fourth door open.
+    monkeypatch.setattr(ledger_client, "call", refuse)
 
 
 def _range_answer(rev_range, *, allowed, commits=1, blocking=0, admission_state="SET",

@@ -25,7 +25,7 @@ Exit codes, from the fleet vocabulary (mcpcommon/vocabulary.py:EXIT_CODES):
     3  UNDETERMINED: the method could not be run or its output could not be read, or a
        control's mutation could not be applied, so nothing was decided
 
-Standard library only. Writes nothing outside a temporary directory, except --summary FILE,
+Standard library plus the repository's own mcpcommon. Writes nothing outside a temporary directory, except --summary FILE,
 which is appended to (CI passes $GITHUB_STEP_SUMMARY).
 """
 from __future__ import annotations
@@ -42,6 +42,10 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+# Appends go through the fleet's one append path (verdictLedger/tests/test_one_append_path.py
+# refuses any other append-mode open in the repository).
+sys.path.insert(0, str(ROOT))
+from mcpcommon.appendlog import append_line  # noqa: E402
 
 SUBMISSIONS = "usnistgov/ai-metrology-submissions"
 
@@ -283,14 +287,12 @@ def main(argv=None) -> int:
     except (Undetermined, OSError) as e:
         print(f"UNDETERMINED: {method['label']}: {e}", file=sys.stderr)
         if a.summary:
-            with open(a.summary, "a", encoding="utf-8") as f:
-                f.write(f"### NIST AI Metrology: {method['label']}\n\n⚠️ UNDETERMINED: {e}\n\n")
+            append_line(a.summary, f"### NIST AI Metrology: {method['label']}\n\n⚠️ UNDETERMINED: {e}\n\n")
         return 3
     report = render(method, rows, controls)
     print(report)
     if a.summary:
-        with open(a.summary, "a", encoding="utf-8") as f:
-            f.write(report + "\n")
+        append_line(a.summary, report + "\n")
     failed = [r for r in rows if not r["ok"]]
     survived = [c for c in controls or [] if not c["went_red"]]
     return 1 if failed or survived else 0

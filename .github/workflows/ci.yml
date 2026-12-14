@@ -100,7 +100,6 @@ jobs:
         run: |
           git config --global user.name "ci"
           git config --global user.email "ci@example.invalid"
-          git config --global init.defaultBranch main
       - name: Install dependencies
         shell: bash
         run: |
@@ -110,6 +109,11 @@ jobs:
           fi
       - name: Test suite
         working-directory: ${{ matrix.server }}
+        # cmd, not the default pwsh: PowerShell 7 exports a PSModulePath that Windows
+        # PowerShell 5.1 then inherits, so the 5.1 processes mcpSupervisor's tests start
+        # cannot load Microsoft.PowerShell.Utility ("Get-FileHash is not recognized").
+        # Measured on the first run, 2026-12-14.
+        shell: cmd
         run: python -m pytest -q
 
   hygiene:
