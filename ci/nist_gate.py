@@ -273,6 +273,9 @@ def main(argv=None) -> int:
     ap.add_argument("--controls", action="store_true", help="also run the planted-defect controls")
     ap.add_argument("--summary", help="append the markdown report to this file")
     a = ap.parse_args(argv)
+    # The report carries ✅/❌. A Windows runner's console is cp1252 and cannot encode them;
+    # measured 2026-12-14, all three Windows jobs crashed printing a passing report.
+    sys.stdout.reconfigure(encoding="utf-8")
     method = METHODS[a.method]
     try:
         rows = method["check"](ROOT / method["folder"])

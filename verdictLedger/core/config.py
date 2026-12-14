@@ -260,13 +260,17 @@ class Config:
         ):
             node = p.get(block)
             if not isinstance(node, dict) or key not in node:
+                # ⚠ Kept OUT of the f-string: a backslash inside an f-string expression is
+                # Python 3.12+ syntax, and the Evidence Currency README promises 3.11. Measured
+                # 2026-12-14: CI on 3.11 failed to import this module at all.
+                _TODAYS_VALUE = {"push.bar": '"tip_green"'}
                 raise ConfigError(
                     f"policy.{dotted} is not set. It governs {what}. Its built-in "
                     f"fallback is the PERMISSIVE direction, so an absent key quietly "
                     f"buys the looser rule — write the value you are actually running "
                     f"under into the policy file. To keep today's behaviour exactly, "
                     f"set it to "
-                    f"{'\"tip_green\"' if dotted == 'push.bar' else 'false'}.")
+                    f"{_TODAYS_VALUE.get(dotted, 'false')}.")
             # ⚠ `False` IS A CONFIGURED VALUE. A truthiness test here would refuse the
             # very value coverage.require_complete actually holds.
             if not isinstance(node[key], kind) or isinstance(node[key], bool) != (kind is bool):
