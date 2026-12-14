@@ -186,9 +186,12 @@ def test_a_stale_but_reachable_tracking_cache_forgives_nothing(ledger, tmp_path)
     bare = _publish(tmp_path, mid)
     _enable(ledger)
 
-    # the remote moves; the local tracking ref is NOT refetched, so the cache is now stale
-    subprocess.run(["git", "push", "-q", "--force", str(bare), base + ":refs/heads/main"],
-                   cwd=tmp_path, check=True, capture_output=True)
+    # the remote moves; the local tracking ref is NOT refetched, so the cache is now stale.
+    # ⚠ Moved INSIDE the bare repo, not by pushing to it. Measured 2026-12-14: a newer git (the
+    # GitHub Windows runner's) updates origin/main when you push to a URL that matches the
+    # `origin` remote, so the cache was silently refreshed and the stale case never existed.
+    subprocess.run(["git", "--git-dir", str(bare), "update-ref", "refs/heads/main", base],
+                   check=True, capture_output=True)
 
     result = _check(ledger, tmp_path, base + ".." + tip,
                    [_rec(STEP, PATH, _blob(tmp_path, tip, PATH), tip)])

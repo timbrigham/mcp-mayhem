@@ -222,7 +222,7 @@ def test_a_down_ledger_refuses_with_its_own_error_type(robot, repo, tmp_path,
     assert robot.read("log", ["origin/illustrated", "--oneline"])["output"].count("\n") == 0
 
 
-def test_the_real_client_names_the_no_fallback_rule(monkeypatch):
+def test_the_real_client_names_the_no_fallback_rule(monkeypatch, real_ledger_call):
     """The wording matters: a caller told only "unreachable" may go looking for a
     way around. Tested against the REAL client on a dead port, not a fixture."""
     monkeypatch.setattr(ledger_client, "URL", "http://127.0.0.1:59999/mcp")

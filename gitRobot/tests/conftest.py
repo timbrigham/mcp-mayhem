@@ -112,6 +112,7 @@ def _never_a_live_ledger(monkeypatch):
     # `tag_create` reads `policy` and `requirements` reads the registry through `call`, so two
     # tests passed on this machine ONLY because the real ledger on :8011 answered. On a runner
     # with no ledger both failed. Stubbing three named functions left the fourth door open.
+    _REAL["call"] = ledger_client.call
     monkeypatch.setattr(ledger_client, "call", refuse)
 
 
@@ -124,6 +125,17 @@ def _range_answer(rev_range, *, allowed, commits=1, blocking=0, admission_state=
             "admission_state": admission_state, "not_gating": [],
             "config_sha": "policy-sha", "commits": [], "missing": [], "stale": [],
             "failed": [], "legacy": [], "line": line, **extra}
+
+
+_REAL = {}
+
+
+@pytest.fixture
+def real_ledger_call(monkeypatch):
+    """The REAL `call`, for a test that must exercise the client's own transport (on a dead
+    port, never :8011). Restores what `_never_a_live_ledger` stubbed, for this test only."""
+    from core import ledger as ledger_client
+    monkeypatch.setattr(ledger_client, "call", _REAL["call"])
 
 
 @pytest.fixture
