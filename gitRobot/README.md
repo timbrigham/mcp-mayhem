@@ -1,342 +1,337 @@
 # gitRobot
 
-Mediated git for **one** repository. Destructive operations are refused, mutating
-operations are gated and audited, reads pass straight through, and every mutating
-call leaves a record — including the refused ones and the clean ones.
+A git front end for AI coding agents, bound to one repository. Operations that can destroy
+work are refused, operations that change the repository are gated and audited, and reads pass
+straight through. Every mutating call leaves an audit record, including refusals and clean
+passes.
+
+It is an MCP server (`gitrobot_server/`) over a library and command line (`core/`). The rules
+live in `core`, so they still apply from the command line when the server is down.
+
+## Quick start
+
+Python 3.11+. Run it from the `gitRobot/` folder, as `scripts/serve.ps1` and the supervisor
+sample do, or after `pip install -e .`. The code finds the shared `mcpcommon/` package by its
+position in this repository, and that package is not part of the install, so a non-editable
+install of `pyproject.toml`'s `gitrobot` and `gitrobot-mcp` entry points will not run.
+
+Set the repository first. The built-in default is the author's own checkout and will not exist
+on your machine:
 
 ```
-gitrobot --repo <path-to-repo> status
-gitrobot read log -5 --oneline
-gitrobot stage src/a.lean docs/b.md
-gitrobot commit .msg.txt --reason "fix the valuation bridge"
-gitrobot preflight
-gitrobot push illustrated --reason "ship the fix"
+$env:GITROBOT_REPO = "C:\path\to\repo"      # or pass --repo before the subcommand
+python -m core.cli read log -5 --oneline
+python -m core.cli stage src/app.py docs/notes.md
+python -m core.cli commit .msg.txt --reason "fix the parser"
+python -m core.cli preflight
+python -m core.cli push feature --reason "ship the parser fix"
 ```
 
----
+`commit` and `preflight` run the target repository's `tools/verify/hooks.py`: without it,
+`commit` refuses and commits nothing, and `preflight` reports a failed run. `preflight` and
+`status` also ask verdictLedger, and wait on it if it is slow to answer. `push` on the main
+repository needs a reachable verdictLedger and a non-empty admission set for `push` (see
+below). Reads, `stage` and `worktree` need neither.
 
-## ⚠ This is layer 2 of 3, and it is not sound on its own
+Global options (`--repo`, `--data`, `--actor`, `--repo-mode`) go before the subcommand.
 
-gitRobot raises friction against **drift**. It cannot bind an actor who controls
-the machine, and it must not be read as if it could.
+Run the MCP server:
 
-| layer | what it is | soundness |
+```
+$env:GITROBOT_REPO = "C:\path\to\repo"
+python -m gitrobot_server.server        # or scripts\serve.ps1
+```
+
+It serves streamable HTTP on `127.0.0.1:8010` by default. See
+[`gitrobot_server/README.md`](gitrobot_server/README.md) for the tool list and registration.
+
+The command line covers `read`, `status`, `stage`, `commit`, `preflight`, `push`, `fetch`,
+`switch`, `merge`, `rebase`, `branch-delete`, `tag-create`, `remove-files`, `worktree`,
+`explain`, `history` and the `audit-db-*` commands. These are MCP only: `unstage`, `squash`,
+`pull_request`, `ledger_subjects`, `attest`, `admission`, `requirements`, `preflight_status`,
+`push_status` and `vocabulary`. Exit codes: 0 success, 1 refusal or gate or git failure,
+2 usage error.
+
+## Where it sits: one layer of three
+
+gitRobot adds friction against an agent that drifts. It cannot bind an actor who controls the
+machine.
+
+| layer | what it is | strength |
 |---|---|---|
-| 1 | remote branch protection + required status checks | **the only sound layer — ON THE BRANCHES WHERE IT IS ACTUALLY ON** |
-| 2 | **gitRobot + a PreToolUse deny on direct `git`** | cooperative; defeats drift, not intent |
-| 3 | the installed git hooks | a backstop gitRobot keeps reachable |
+| 1 | remote branch protection and required status checks | the only layer that holds against a determined actor, and only on branches where it is enabled |
+| 2 | gitRobot, plus a client-side rule that denies the agent direct `git` | cooperative; stops drift, not intent |
+| 3 | the repository's installed git hooks | a backstop gitRobot always leaves in the path |
 
-> ⛔ **LAYER 1 IS SOUND WHERE IT IS CONFIGURED, AND THAT IS NOT AUTOMATICALLY YOUR BRANCH.**
-> Reported by the ZeroParadox consumer 2026-09-08, measured on their side and NOT verifiable
-> from gitRobot's read tools: `main` reports `protected: true`, and **`illustrated` — the
-> branch every one of their commits actually lands on — reports `protected: false`.** So for
-> the branch in daily use, the layer this table calls *the only sound one* is not present, and
-> layer 2 is carrying the whole load.
->
-> ⚠ The tiering above is unchanged and correct. What was wrong is reading "the only sound
-> layer" as a statement about THIS repository rather than about a control that has to be
-> switched on per branch. gitRobot cannot see branch-protection settings, so it cannot warn
-> you: **checking it is the reader's job, per branch, and this note exists because two
-> documents each held half of that and neither could see the other.**
+Branch protection is configured per branch, and gitRobot cannot see it. Check it yourself for
+each branch the agent actually pushes to; on an unprotected branch, layer 2 carries the whole
+load.
 
-Installing this closes nothing on its own. Layer 2 works because the agent has no
-hands, not because the door has a better lock — and an agent that decides to route
-around it (a wrapper script, a base64-encoded command, indirection through a
-variable) can. That is an accepted limit, not an oversight: the threat model is a
-well-intentioned session under pressure treating a block as an obstacle, and
-against that, capability removal is the effective control.
+Installing gitRobot closes nothing on its own. It works because the agent is denied direct
+`git` and is given these tools instead. An agent that sets out to route around it (a wrapper
+script, an encoded command, indirection through a variable) can. That is an accepted limit:
+the threat model is a well-intentioned agent under pressure treating a block as an obstacle,
+and against that, removing the capability is the effective control.
 
-**No key, no token, no shared secret.** A local secret is readable by the actor it
-defends against. The value here is capability removal and auditability, not
-authentication.
+There is no key, token or shared secret. A local secret is readable by the actor it would
+defend against, so the value here is capability removal and auditability, not authentication.
 
-## Why *all* of git, not just push
+## Why it mediates all of git, not just push
 
-The push gate was the entry point. Pushing is not where the damage happened.
+The costly failures were not pushes. An agent asked to leave a repository as it found it ran
+`git reset --hard`, destroyed uncommitted work, and then accurately reported the tree clean.
+No git hook can prevent that (checked on git 2.45.1):
 
-An agent told to "leave the repository exactly as it found it" ran `git reset
---hard` three times on a shared tree, destroyed an uncommitted `CLAUDE.md` edit,
-and then correctly reported *"tracked tree clean, HEAD unchanged"* — which was
-true, and was the destruction.
+- `git clean -fd` fires no hooks at all.
+- `git checkout -- .` fires only post-hooks, after the files are overwritten.
+- `git reset --hard` with a hook that exits 1 returns 128 with `fatal: ref updates aborted by
+  hook`, and the uncommitted work is gone anyway: the working tree is overwritten before the
+  ref update the hook guards.
 
-**No hook fires on that.** Measured 2026-08-22 on git 2.45.1:
-
-- `git clean -fd` fires **zero** hooks; the file is simply gone.
-- `git checkout -- .` fires only *post*-hooks — after the overwrite.
-- `git reset --hard` with a hook that exits 1 prints `fatal: ref updates aborted
-  by hook`, returns 128, **and the uncommitted work is gone anyway** — the
-  worktree clobber happens before the ref transaction the hook guards.
-
-So the most expensive class of incident in this project is invisible to every
-hook-shaped mechanism. It has to be refused at the tool surface, which is what
-Tier 1 is.
+So these operations have to be refused at the tool surface.
 
 ## The three tiers
 
-Split by what an operation can **destroy**, never by mirroring git's command list.
+Operations are grouped by what they can destroy, not by git's command list.
 
-### Tier 1 — refused outright
+### Tier 1: refused
 
-`reset --hard` (and `--merge`/`--keep`) · `checkout -- <paths>` / `restore` ·
-`clean` · `stash` (mutating forms)
+`reset --hard` (and `--merge` / `--keep`), `checkout -- <paths>`, `restore`, `clean`, and the
+mutating forms of `stash`.
 
-Every refusal **names the alternative**: a detached worktree under a scratch area
-outside the repository, with its own HEAD, index and working tree. A refusal that
-does not say what to do next is how bypasses get invented, so the alternative is a
-required field, not a nicety.
+Every refusal names the alternative: a private detached worktree under a scratch folder
+outside the repository (`%TEMP%\gitrobot-worktrees`), with its own HEAD, index and working
+tree. The alternative is a required part of every refusal, because a refusal that does not say
+what to do next invites a workaround. Each refusal also carries a `refusal_id`; `explain` returns
+the long form.
 
-> *"Restore the tree"* and *"preserve the tree"* are different instructions and
-> only the caller knows which was meant. gitRobot resolves the ambiguity by
-> refusing the destructive reading.
-
-### Tier 2 — mediated
+### Tier 2: mediated
 
 | operation | what gitRobot enforces |
 |---|---|
-| `stage` | named paths only; `-A`/`.`/`-u` refused on the main repo (background agents write here concurrently, and a scratch probe reached permanent history that way). `.claude-local` is exempt — bulk add is its documented flow — reached as a **named mode**, never a path. |
-| `commit` | the project's `pre-commit` pipeline runs **first**, so a failing gate costs a report rather than a half-made commit; the installed hook runs again during the commit as the backstop. Message read from a **file**, never argv. |
-| `preflight` | STARTS the full `pre-push` pipeline **without pushing** and returns at once; the verdict is recorded against the current HEAD when it lands |
-| `preflight_status` | `running` / `passed` / `failed` / **`died`** / `none` for the current HEAD |
-| `push` | refuses without a stated reason, and on the main repository unless verdictLedger allows the range being pushed. A passing `preflight` is **not** required; it is an early, non-blocking run of the same pipeline |
-| `switch` / `merge` / `rebase` | refused while the tree is dirty. `rebase` additionally refuses to rewrite commits **already on the remote** |
-| `branch_delete` | **safe delete only** — an unmerged branch is refused, never force-deleted |
-| `tag_create` | annotated tags only; there is deliberately **no tag deletion** |
-| `remove_files` | `git rm` on named paths; a file with uncommitted work is refused |
+| `stage` | named paths only. `-A`, `.` and `-u` are refused on the main repository, because other agents may be writing to the same checkout and a bulk add stages their files too. |
+| `unstage` | named paths only; removes index entries and never touches the working tree |
+| `commit` | the project's `pre-commit` pipeline runs first, so a failing gate costs a report rather than a half-made commit; the installed hook runs again during the commit. The message is read from a file, never from an argument. `worktree=<path>` commits from a registered worktree, and the gate runs in that tree. |
+| `preflight` | starts the full `pre-push` pipeline without pushing and returns at once; the result is bound to the HEAD it ran against |
+| `preflight_status` | `running`, `passed`, `failed`, `died` or `none` for the current HEAD |
+| `push` | requires a stated reason. On the main repository it also requires verdictLedger to report the commit range being pushed as satisfying the admission set (below). A passing `preflight` is not required and is not consulted. Runs in the background; `push_status` reports the outcome. |
+| `switch` | refused while the tree is dirty |
+| `merge` | `--no-ff`, reason required, gated like a commit. A dirty tree does not block it: uncommitted work on paths the merge does not touch is carried forward and listed in the receipt. |
+| `rebase` | refused while dirty, and refused if it would rewrite commits already on the remote |
+| `squash` | replaces `onto..HEAD` with one commit carrying HEAD's existing tree. For remediation, not a routine step. Refused while dirty, on a detached HEAD, on an empty range, or if any commit in the range is already on the remote. |
+| `branch_delete` | safe delete only; an unmerged branch is refused, never force-deleted |
+| `tag_create` | annotated tags only. There is no tag deletion. |
+| `remove_files` | `git rm` on named paths; a path with uncommitted changes is refused unless `cached` |
 | `fetch` | updates remote-tracking refs; destroys nothing |
-| `worktree` | **encouraged** — the sanctioned escape from Tier 1, in one call |
+| `worktree` | `add`, `list`, `remove`, `prune`, `reap`. The sanctioned alternative to every Tier 1 operation. |
+| `pull_request` | open a GitHub pull request, read its status, or update the body of one gitRobot opened. Only for `(head, base)` pairs listed in `config/pull_requests.v1.json`, through `gh`. No merge, approve or close. The shipped file allows a single pair from the author's setup; replace it with yours. |
+| `ledger_subjects` | verifies the git blob ids a checker says it read against the index (or another ref), for recording a verdict |
+| `attest` | lets the project's pre-commit hook ask whether gitRobot's own gate already passed for exactly this staged tree in this run; single use |
 
-**Why `preflight` is separate from `push`.** A gate that runs *inside* the push has
-a zero-length response window: the push completes in the same invocation, so the
-findings arrive after the irreversible act. Splitting the verdict from the act is
-the point. A preflight is bound to the HEAD it ran against and authorises nothing: it
-gives early findings, and the push decision is verdictLedger's, made for the exact range
-being pushed.
+**Why `preflight` is separate from `push`.** A gate that runs inside the push reports after the
+push has happened. Running the same pipeline beforehand gives findings while they can still be
+acted on. The push decision itself belongs to verdictLedger, evaluated for the exact range being
+pushed.
 
-**Why `preflight` does not wait.** Measured 2026-08-22: the real pipeline took
-~155s. ⚠ IT NO LONGER DOES — 2026-09-08 it ran **743s**, and before the consumer's
-`env=` fix it hit the 1800s cap at exit 124. The ARGUMENT below is unchanged and got
-stronger; the number is a floor, not a current measurement. Held open, that outlives two separate limits — the caller's ~120s call
-window, and (the one that actually bit) the supervisor's 30s health poll. FastMCP
-runs a synchronous tool function *on the event loop*, so a blocking call stalls
-the whole server; the supervisor saw gitRobot unresponsive, declared it Down,
-restarted it, and killed the run mid-flight, losing both the verdict and its audit
-trail. So every tool is `async` and offloads to a worker thread, and `preflight`
-writes a `started` row, runs in the background, and appends the verdict when it
-lands. An interrupted run is reported as **`died`** rather than as silence —
-because "it failed" and "it never ran" are different facts.
+**Why `preflight` and `push` return immediately.** The pre-push pipeline can run for many
+minutes (up to the 1800 s cap), which outlives both an MCP client's call window and the
+supervisor's 30-second health poll. FastMCP runs a synchronous tool on the event loop, so one
+blocking call stalls the whole server, and the supervisor would restart it mid-run. Every tool
+is therefore `async` and offloads to a worker thread; `preflight` and `push` write a `started`
+row, run in the background, and record their outcome when it lands. An interrupted run is
+reported as `died`, because "it failed" and "it never ran" are different facts. A `died` push
+may still have reached the remote, so check `read(op='ls-remote')` before retrying. This
+applies to the MCP tools; the command line waits for the result by default
+(`preflight --no-wait` returns at once, but the run happens in a background thread of the
+command-line process and stops when that process exits, so from the command line use the
+waiting form).
 
-**Why there is no acknowledgement flag.** The spec said these refuse "unless
-explicitly acknowledged". No such parameter was built: an acknowledgement flag is
-shaped exactly like the `force` / `allow_dirty` parameters that must stay absent,
-and that absence is what the whole design rests on. The escape is an action —
-commit the work, or take a worktree — and both leave it somewhere a person can
-still find it, which an acknowledged switch does not.
+**Why there is no acknowledgement flag.** An "I acknowledge" parameter has the same shape as the
+`force` and `allow_dirty` parameters that must stay absent. The way past a dirty-tree refusal is
+an action, committing the work or taking a worktree, and both leave the work somewhere a person
+can find it.
 
-**`.claude-local` is a separate repository, and the same verbs reach it.**
-`stage` / `commit` / `push` / `fetch` / `remove_files` / `read` all take
-`repo_mode='.claude-local'`, which targets that nested repo and its own remote.
-Two rules follow from it being genuinely separate: it has **no gate pipeline**, so
-`push` there requires no preflight (demanding a verdict from a pipeline that does
-not exist would make the operation unreachable, not safe); and its contents must
-**never enter the production repo**, so staging a `.claude-local` path in `main`
-mode is refused with a pointer to the right mode. The audit records the tree that
-was actually touched — logging the main repo's HEAD for a nested write would be a
-log that lies.
+**gitRobot does not reimplement the gate pipeline.** It runs the project's own
+`tools/verify/hooks.py pre-commit` or `pre-push` in the target repository (timeouts 300 s and
+1800 s). If that entry point is missing, gitRobot refuses rather than skipping the gate. What it
+adds is that the pipeline cannot be skipped with a flag and that its outcome is recorded. The
+hook receives `GITROBOT_OP` and `GITROBOT_RUN_ID` (and `GITROBOT_ADMITTED`) as provenance; they
+are informational, not evidence.
 
-**gitRobot does not reimplement the gate pipeline.** It invokes the project's own
-`tools/verify/hooks.py <phase>`. There was previously one pipeline in shell and
-one in Python; they measurably disagreed three ways while checking disjoint
-things, and the shell half was retired for it. A third implementation would drift
-the same way. What gitRobot adds is that the pipeline cannot be skipped with a
-flag, and that its verdict is recorded.
+**The admission set.** `config/admission.v1.json` lists, per action (`commit`, `push`, `tag`),
+which registered verdictLedger check types must be green. verdictLedger owns what may be
+recorded and how completeness is computed; gitRobot owns only which types gate which action, so
+lowering the bar takes edits in two systems. An absent or unreadable file refuses, its
+`default` must be `NOT_ADMITTING`, and an empty list for an action refuses that action on the
+main repository. The shipped file names the author's own check types; replace them with yours.
 
-### Tier 3 — read-through
+**An optional nested repository.** `stage`, `unstage`, `commit`, `push`, `fetch`,
+`remove_files` and `read` accept `repo_mode='.claude-local'`, which targets a separate git
+repository at `.claude-local/` inside the target repository (for agent working notes) and its
+own remote. It is a named mode, never a path. Bulk staging is allowed there, and it has no gate
+pipeline, so `push` there needs no ledger verdict; the reason and the audit row still apply.
+Staging a `.claude-local` path in `main` mode is refused with a pointer to the right mode. The
+audit records the repository that was actually touched.
 
-`status` `log` `diff` `show` `ls-files` `ls-remote` `rev-parse` `rev-list`
-`cat-file` `describe` `blame` `shortlog`, plus the read forms of
-`config` `branch` `remote` `worktree` `stash` `tag`.
+**Worktree reaping.** The server sweeps abandoned worktrees hourly: clean ones after 48 hours,
+dirty ones after 7 days (`config/worktree_reaper.v1.json`). Commits survive, since a
+worktree's objects live in the shared store; only uncommitted state is at risk. The main
+checkout is never reaped.
 
-No gates, no audit, no confirmation. **An agent that cannot read repository state
-is blind, and a blind agent makes worse decisions, not safer ones.** Reads depend
-on nothing but a subprocess call — not the gate pipeline, not the preflight, not
-network.
+### Tier 3: read-through
 
-**It is an allow-list, and that inversion is deliberate.** An enumerated
-deny-list permits every subcommand nobody has thought of yet — this project's most
-repeated defect. Here an unclassified operation is refused until someone
-classifies it. `branch --list` reads; `branch -D` deletes; splitting by subcommand
-alone would have let the second through.
+`status`, `log`, `diff`, `show`, `ls-files`, `ls-remote`, `rev-parse`, `rev-list`, `cat-file`,
+`describe`, `blame`, `shortlog`, `grep`, plus the read forms of `config`, `branch`, `remote`,
+`worktree`, `stash` and `tag`.
+
+No gates, no audit, no confirmation. An agent that cannot read repository state makes worse
+decisions, not safer ones, so reads depend on nothing but a subprocess call: not the gate
+pipeline, not the ledger, not the network.
+
+This is an allow-list. An operation nobody has classified is refused until someone classifies
+it, and classification goes down to the flag: `branch --list` reads, `branch -D` deletes.
 
 ## Absent by design
 
-No `force`, no `no_verify`, no `skip_gates`, no `allow_dirty`, no `repo`, no raw
-`passthrough(cmd)`. Their absence is what makes the installed hooks a real
-backstop instead of an honour system, so it is **asserted by a test**, not assumed.
-*A control nobody has seen fail is a hypothesis.*
+There is no `force`, `no_verify`, `skip_gates`, `allow_dirty` or `repo` parameter, and no raw
+`passthrough(cmd)`. A test asserts they stay absent; their absence is what makes the installed
+hooks a real backstop.
 
-Git's own redirect and override flags are refused anywhere they can be passed:
-`-C`, `-c`, `--git-dir`, `--work-tree`, `--exec-path`, `--namespace`, `--config-env`.
-Each would point git at a different repository or change what runs.
+Git's redirect and override options are refused wherever they could be passed: `-C`, `-c`,
+`--git-dir`, `--work-tree`, `--exec-path`, `--namespace`, `--config-env`,
+`--no-replace-objects`. So are `--no-verify`, `-n`, `--force`, `-f` and `--force-with-lease`.
+A few reads are exempt where git uses the same token harmlessly: `log -n`, `grep -n`, `tag -n`,
+and `rev-parse --git-dir`, which only prints the path.
 
-`GITROBOT_REPO` is an allow-list of one, resolved at startup. There is no repo
-argument: accepting one would make this a general-purpose git proxy for every
-checkout on the machine — a strictly worse hole than the one it closes.
+A push branch name starting with `-` or `+`, containing `:`, or under `private/` is refused,
+and the name must be an existing local branch, because refspec syntax can express a force push.
 
-**Where these restrictions are claimed.** They are claimed for the two surfaces an agent
-is given: the MCP tools and the `gitrobot` command line. The Python library is the
-implementation, not a boundary. Its tool methods (`read`, `stage`, `commit`, …) apply
-the same checks, but in-process code can reach git directly (`GitRobot.git`), so
-nothing here holds against code running inside the same Python process.
+The repository is fixed at startup by `GITROBOT_REPO`. There is no repository argument:
+accepting one would turn this into a git proxy for every checkout on the machine.
+
+These restrictions are claimed for the two surfaces an agent is given: the MCP tools and the
+command line. The Python library is the implementation, not a boundary; in-process code can
+reach git directly (`GitRobot.git`).
 
 ## The audit log
 
-Every Tier 1 and Tier 2 call appends one line to `data/git_ops.jsonl` — timestamp,
-actor, operation, arguments, HEAD, branch, tree state, decision, gate verdicts
-where run, **which WORKTREE it happened in** (added 2026-09-08 — before that a commit
-made in an isolated reviewer worktree and one made in the shared checkout produced
-identical receipts), the caller's reason, the refusal's *alternative* (so `explain` survives
-a restart), and the writing `pid` (so an interrupted run is detectable). Append-only, same shape as the sibling
-registry's audit sidecar.
+Every Tier 1 and Tier 2 call appends one record: timestamp, actor, operation, arguments, HEAD,
+branch, tree state, worktree, decision, gate results where run, the caller's reason, a refused
+call's alternative (so `explain` works after a restart), and the writing process id (so an
+interrupted run is detectable). It is append-only.
+
+Clean passes are logged as well as refusals. A gate that writes only on a finding leaves
+"judged clean" and "never ran" indistinguishable afterwards, which is exactly the state in
+which a control can stop working unnoticed.
+
+Tier 3 reads are not logged.
 
 ### Storage backends: `jsonl` and `sqlite`
 
-`GITROBOT_AUDIT_BACKEND` picks where the log lives.
+`GITROBOT_AUDIT_BACKEND` selects where the log lives.
 
-- **`jsonl`** (the default): the file at `GITROBOT_DATA` is the log.
-- **`sqlite`**: `<GITROBOT_DATA>.sqlite3` is the log, and the server reads and writes only that
-  database. The JSONL file becomes an append-only **mirror** written by a separate process, and
-  nothing ever reads it back into the log.
+- `jsonl` (default): the file at `GITROBOT_DATA` is the log.
+- `sqlite`: `<GITROBOT_DATA>.sqlite3` is the log, and the server reads and writes only the
+  database. The JSONL file becomes an append-only mirror written by a separate process
+  (`audit-db-mirror`), and it is never read back into the log.
 
-Why it changed (2026-12-04): every status, history and explain call used to parse the whole
-log. At 96.6 MB and 65,826 rows, each parse cost about 340 MB and 0.6–1 s, and the server's
-private memory had reached 2.7 GB. On SQLite the same lookups take 1–3 ms.
+SQLite exists for scale: on a log of about 66,000 rows (97 MB), each status, history or explain
+call that parsed the whole JSONL file took 0.6 to 1 s and about 340 MB of memory; the same
+lookups on SQLite take 1 to 3 ms.
 
-The database stores each line's **exact bytes**, with its sha256 and a hash chain. Triggers
-refuse any UPDATE or DELETE. The lookup columns (`op`, `decision`, `head`, `run_id`, and the
-refusal id parsed from `detail`) are derived from the line, and `audit-db-verify` recomputes
-them. Every answer is still checked against the parsed row, so a wrong column can't produce a
-wrong answer. The code is `mcpcommon/sqlitelog.py`.
+The database stores each line's exact bytes with its sha256 and a hash chain, and triggers
+refuse UPDATE and DELETE. The lookup columns (`op`, `decision`, `head`, `run_id` and the
+refusal id) are derived from each line and recomputed by `audit-db-verify`, and every answer is
+checked against the parsed row. The implementation is `mcpcommon/sqlitelog.py`.
 
-Each backend refuses the other's state instead of guessing:
-
-- `jsonl` refuses if the database exists, because writing to the file would bypass the log.
-- `sqlite` refuses if the database is missing and the JSONL file holds history, because
-  starting empty would hide that history.
+Each backend refuses the other's state rather than guessing: `jsonl` refuses if the database
+exists, and `sqlite` refuses if the database is missing while the JSONL file holds history.
 
 | command (`python -m core.cli --data <git_ops.jsonl> …`) | what it does |
 |---|---|
-| `audit-db-import` | Builds `<data>.sqlite3` from the JSONL file. Installs it only if exporting it gives back the source byte for byte. CRLF rows and the one blank line in the live log are preserved. |
-| `audit-db-export [--dest F]` | Writes every line to `F` in one atomic replace, each checked against its hash and the chain. |
-| `audit-db-mirror [--verify]` | Appends new rows to the mirror. Each run checks the mirror's size and last line; `--verify` also verifies the whole database and compares every mirror line, then prints the sha256 a backup must carry. It refuses, and changes nothing, if the mirror is not an exact prefix of the database. |
-| `audit-db-verify` | Checks sequence, hashes, chain, lookup columns and head. Exit 1 on any finding. |
-| `audit-db-ack` | **A `#sudo` action.** After a deliberate emergency edit, re-stamps every hash and the head. |
+| `audit-db-import` | builds `<data>.sqlite3` from the JSONL file, and installs it only if exporting it reproduces the source byte for byte |
+| `audit-db-export [--dest F]` | writes every line to `F` in one atomic replace, each checked against its hash and the chain |
+| `audit-db-mirror [--dest F] [--verify]` | appends new rows to the mirror. `--verify` also verifies the whole database, compares every mirror line, and prints the sha256 a backup must carry. Refuses, changing nothing, if the mirror is not an exact prefix of the database. |
+| `audit-db-verify` | checks sequence, hashes, chain, lookup columns and head; exit 1 on any finding |
+| `audit-db-ack` | after a deliberate emergency edit, re-stamps every hash and the head. The command itself checks nothing and asks for no approval; as a matter of policy, run it only with the repository owner's explicit approval for that edit. |
 
-**Rebuilding** the database from the mirror, a backup or an export is `audit-db-import` on that
-file. A test (`test_the_database_rebuilds_from_its_own_mirror`) proves the rebuilt database
-exports the same bytes, reaches the same chain head, and keeps appending on the same chain.
+To rebuild the database from the mirror, a backup or an export, run `audit-db-import` on that
+file. A test proves the rebuilt database exports the same bytes, reaches the same chain head and
+keeps appending on the same chain.
 
-**Emergency edit:** in ONE transaction, drop `lines_no_update` (or `lines_no_delete`), make the
-edit, and recreate the trigger. Then run `audit-db-ack`. Until then, `audit-db-verify` names the
+Emergency edit: in one transaction, drop `lines_no_update` (or `lines_no_delete`), make the
+edit, and recreate the trigger; then run `audit-db-ack`. Until then, `audit-db-verify` names the
 edited rows, and the mirror keeps the original bytes and refuses to continue past them.
 
-**Refusals are logged too, and so are clean passes.** This comes directly from a
-measured defect: the consumer project's push gate spends real time and real money
-per run and writes no file at all when everything passes, because it only writes
-on a finding. Afterwards, *"judged clean"* and *"never ran"* are
-indistinguishable — which is precisely the state in which a control has quietly
-stopped working.
+## Configuration
 
-Tier 3 reads are not logged. They change nothing, and the volume would bury the
-signal.
+| env var | default | purpose |
+|---|---|---|
+| `GITROBOT_REPO` | none usable (see below) | the one repository this may act on |
+| `GITROBOT_DATA` | `data/git_ops.jsonl` | the audit log (`jsonl`), or its mirror (`sqlite`) |
+| `GITROBOT_AUDIT_BACKEND` | `jsonl` | `jsonl` or `sqlite` |
+| `GITROBOT_HOST` / `GITROBOT_PORT` | `127.0.0.1` / `8010` | server bind address |
+| `GITROBOT_ACTOR` | `mcp` (server), `cli` (command line) | actor recorded in the log |
+| `GITROBOT_LEDGER_URL` | `http://127.0.0.1:8011/mcp` | verdictLedger, consulted by `push` |
+| `GITROBOT_LEDGER_TIMEOUT` | `60` | seconds per ledger request |
+| `GITROBOT_ADMISSION` | `config/admission.v1.json` | the admission set |
+
+Always set `GITROBOT_REPO` (or pass `--repo`). The built-in default is the author's own checkout
+and will not exist on your machine; the server checks the repository at startup and fails
+immediately if it is missing.
+
+If verdictLedger is unreachable, `push` on the main repository is refused with error type
+`ledger_unreachable`. There is no fallback route.
 
 ## Architecture
 
 ```
 gitRobot/
-  core/                 engine.py  tiers.py  gates.py  gitio.py  audit.py  errors.py  cli.py
-  gitrobot_server/      server.py               # thin FastMCP transport
-  data/git_ops.jsonl                            # append-only, gitignored
+  core/             engine  tiers  gates  gitio  audit  ledger  errors  cli
+  gitrobot_server/  server.py, results.py      # thin FastMCP transport
+  config/           admission.v1.json  pull_requests.v1.json  worktree_reaper.v1.json
+  data/             git_ops.jsonl               # gitignored
   scripts/serve.ps1
   tests/
 ```
 
-`core` owns everything — repo resolution, tier classification, gate running, git
-invocation, audit. `gitrobot_server` is transport and enforces nothing. **`core`
-is a working library and CLI with no MCP installed**, so if the server is down the
-rules still exist and a human can still apply them.
+`core` owns repository resolution, tier classification, gate running, git invocation and the
+audit log. `gitrobot_server` is transport only.
 
-⚠ **The availability trade is real.** Mediating *all* git means a dead gitRobot
-leaves agents with no git. That is why it is registered with the supervisor
-(health-checked every 30s, automatic repair with backoff) and why Tier 3 must
-never depend on anything but a subprocess call.
+Mediating all of git means that if gitRobot is down, agents have no git. That is why it runs
+under `mcpSupervisor` (health-checked every 30 s, repaired with backoff) and why Tier 3 depends
+on nothing but a subprocess call.
 
-⚠⚠ **The MCP package is `gitrobot_server/`, not `mcp_server/`, and this is
-load-bearing.** The supervisor identifies a running server by process name plus a
-command-line substring — no working-directory or port filter. The sibling registry
-already runs `python -m mcp_server.server`; a second server on that module path
-would be indistinguishable from it, and a gitRobot repair would have targeted and
-killed the registry. Never give two supervised servers the same module path.
+The MCP package is named `gitrobot_server`, not `mcp_server`. The supervisor finds a server's
+process by name plus a command-line substring, and a repair kills every match on the machine;
+`structuredJsonValidator` already runs as `mcp_server.server`, so a shared module path would let
+one server's repair kill the other.
 
-| env var | default | purpose |
-|---|---|---|
-| `GITROBOT_REPO` | `C:\Workspace\ZeroParadox` | the one repo this may act on |
-| `GITROBOT_DATA` | `data/git_ops.jsonl` | the audit log (`jsonl`), or its mirror (`sqlite`) |
-| `GITROBOT_AUDIT_BACKEND` | `jsonl` | `jsonl` or `sqlite`; see *Storage backends* above |
-| `GITROBOT_HOST` / `GITROBOT_PORT` | `127.0.0.1` / `8010` | loopback unless you mean otherwise |
-| `GITROBOT_ACTOR` | `mcp` | actor recorded in the log |
+Both `gitRobot` and `verdictLedger` ship a top-level package named `core`, so an editable
+install of each needs its own environment; running each from its own folder, as
+`scripts/serve.ps1` does, avoids the clash.
 
-## Still open — decisions, not omissions
+## Known limits
 
-1. **Does `push` run the paid LLM gates?** `preflight` runs whatever
-   `tools/verify/hooks.py pre-push` runs; gitRobot does not choose the legs. If
-   those legs should be split from the deterministic ones, that split belongs in
-   the project's own plan, not here.
-2. **`.claude-local`** is lightly mediated (bulk add permitted, no gates). It has a
-   private remote and no pipeline. Deliberate, but worth revisiting.
-3. **`push` does not reach branch or PR creation**, and `gh` is not proxied.
-   Releases mint permanent DOIs; that is a human decision, and it is out of scope
-   until someone decides otherwise.
-4. **The `.claude-local` → OneDrive backup is superseded.** Pushing `.claude-local`
-   to its own private remote is the off-machine path, reachable here via
-   `push(branch=…, repo_mode='.claude-local')`.
-
-   > ⛔ **THIS ITEM USED TO SAY A `PostToolUse` HOOK STILL EXISTED AND SHOULD BE REMOVED.
-   > IT DOES NOT EXIST.** Searched 2026-09-08 by the consumer and independently here:
-   > `PostToolUse` appears **0 times** in ZeroParadox's `.claude/settings.json`, its
-   > `settings.local.json`, the user-level `~/.claude/settings.json`, or this repo's
-   > local settings. The project carries `PreToolUse` hooks only — four matchers, none
-   > of them a backup.
-   >
-   > ⚠ SCOPE, not a bare absence: settings FILES were searched. A managed or enterprise
-   > settings layer is not readable from either side, so this is *not located as of
-   > 2026-09-08* rather than *proven absent*.
-   >
-   > ⭐⭐ THE FINDING IS WHY IT SURVIVED. **Both** this readme and ZeroParadox's
-   > `handoff.md` PART 0b asserted the hook existed and was inert — written
-   > independently, agreeing, and neither author had opened the file. A hook that was
-   > REMOVED and a hook that CANNOT FIRE look identical from every angle except that
-   > one. Neither of us had a reason to look, because both readings produce the same
-   > true conclusion — *the push is the only backup path now*. **A wrong premise
-   > carrying a right conclusion survives indefinitely**, and two documents agreeing
-   > is not corroboration when both inherited the belief rather than measured it.
-
-   Nothing remains to remove; there is no ticket.
-
-   One asymmetry worth carrying into that refactor: the mirror was *automatic* on
-   every commit, whereas a push is a deliberate act someone has to remember. Same
-   coverage, different failure mode — the replacement is only equivalent while the
-   push actually happens.
+- It defeats drift, not intent: an agent determined to reach git another way can.
+- It cannot see branch protection; check layer 1 per branch yourself.
+- `.claude-local` is lightly mediated: bulk add is allowed and there is no gate pipeline.
+- `gh` is not proxied beyond `pull_request`, and there is no merge, approve, close or release
+  operation. Those stay with a human.
+- Whether the pre-push pipeline makes paid model calls is decided by the project's own
+  `tools/verify/hooks.py`, not by gitRobot.
+- A worktree does not carry gitignored or nested content from the main checkout. A checker that
+  enumerates files can see fewer of them there and still exit 0, and gitRobot cannot detect
+  that. Compare subject counts with the main checkout.
 
 ## Tests
 
 ```
-python -m pytest -q          # 324 tests (2026-09-08; the count moves, re-run it)
+python -m pytest -q          # about 2.5 minutes
 ```
 
-Every test runs against a disposable repository created per test — never the
-configured one. A suite for a guard that could damage the thing it guards would be
-its own worst defect. Coverage: a refusal on each Tier 1 operation *with the
-uncommitted work asserted still present afterwards*; `-A` refused on the main repo
-and permitted for `.claude-local`; a blocked commit and a blocked push on a failing
-gate; a clean allow; one audit line per Tier 1/2 call including the clean path; and
-the control asserting the absent parameters are still absent.
+Every test runs against a disposable repository created for that test, never the configured
+one. The suite covers a refusal on each Tier 1 operation with the uncommitted work asserted
+still present afterwards; bulk staging refused on the main repository and allowed for
+`.claude-local`; a commit and a push blocked by a failing gate; a clean allow; one audit record
+per Tier 1 and Tier 2 call, including clean passes; and the absent parameters staying absent.

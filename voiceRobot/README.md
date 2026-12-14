@@ -5,7 +5,7 @@ cloud service involved: the model is [Kokoro](https://github.com/thewh1teagle/ko
 `kokoro-onnx`, and audio plays through `sounddevice`.
 
 Built for reading along. It speaks the **full** reply, paragraph by paragraph, while you read
-it. It does not summarise, and it injects nothing into the session.
+it. It does not summarise, and it injects nothing into the conversation.
 
 ## How a reply reaches the speaker
 
@@ -15,13 +15,14 @@ it. It does not summarise, and it injects nothing into the session.
       -> voiceRobot (resident, supervised)      voice_server/server.py
            clean -> paragraphs -> sentences -> Kokoro -> audio device
 
-- **The model loads once.** Synthesis runs at about 0.2x real time on CPU, measured
-  2026-12-06 (warm). Each paragraph is split into sentences, and each sentence plays while
-  the next one is being synthesised, so speech starts about 0.3 s after the reply arrives.
+- **The model loads once.** Synthesis runs at about 0.2x real time on CPU once warm. Each
+  paragraph is split into sentences, and each sentence plays while the next one is being
+  synthesised, so speech starts about 0.3 s after the reply arrives.
+- **Replies over 400,000 characters are refused, not truncated.**
 - **A new reply preempts the old one.** The cut lands within 0.1 s. It also clears a pause,
   because the pause belonged to the reply being replaced.
 - **The hook fails open and silent.** If the service is down or slow, the hook still exits 0
-  with no output, so no session ever sees an error from read-back. To check that replies are
+  with no output, so Claude Code never sees an error from read-back. To check that replies are
   arriving, watch `received` in `status()`.
 
 ## Cleaning (voice_core/clean.py)
@@ -35,7 +36,7 @@ links are read as their text, and tables are read row by row. Symbols are spelle
 for private terms. Edit the overlay with the pronunciation tools rather than by hand.
 
 Matching is case-sensitive. A term that starts and ends with a letter or digit matches whole
-words only, so `ZP` leaves `ZPLEDGER` alone. A symbol matches anywhere.
+words only, so `DB` leaves `DBNAME` alone. A symbol matches anywhere.
 
 ## Controls (MCP at http://127.0.0.1:8017/mcp)
 
@@ -52,6 +53,16 @@ words only, so `ZP` leaves `ZPLEDGER` alone. A symbol matches anywhere.
 `%LOCALAPPDATA%\voiceRobot\settings.json`. The MCP server is the remote control, not the
 trigger. Using a tool as the trigger would make the model re-send every reply as an argument,
 and the reply would be lost whenever the model forgot to make the call.
+
+## Configuration
+
+| env var | default |
+|---|---|
+| `VOICEROBOT_MODEL` | `%LOCALAPPDATA%\voiceRobot\models\kokoro-v1.0.onnx` |
+| `VOICEROBOT_VOICES` | `voices-v1.0.bin` beside the model |
+| `VOICEROBOT_HOME` | `%LOCALAPPDATA%\voiceRobot` (settings and the local substitution overlay) |
+| `VOICEROBOT_HOST` / `VOICEROBOT_PORT` | `127.0.0.1` / `8017`; a non-loopback host is refused |
+| `VOICEROBOT_URL` (hook) | `http://127.0.0.1:8017/speak` |
 
 ## Install
 

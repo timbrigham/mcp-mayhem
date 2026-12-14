@@ -1,281 +1,352 @@
 # verdictLedger
 
-Every gate step emits a **validated JSON record** saying what it decided, on what,
-and how. Records are append-only. The ledger validates them, serves them back,
-renders the single human line, computes the signal families, and audits git
-history so a bypass of the gate is detectable after the fact.
+An append-only record of check results. Every gate step (a test run, a linter, an AI review, a
+human sign-off) emits a validated JSON record saying what it decided, about which exact file
+content, and how. The ledger validates each record, serves records back, renders the one-line
+human summary, answers whether a commit or push may proceed, computes signal families (counts
+of warning patterns over the stream, such as a check that never fires or a verdict later
+overturned), and audits git history so that a commit that bypassed the gate is detectable
+afterwards.
 
-**An invalid or missing record means UNDECIDED, which blocks.** That is the entire
-safety property: *the store cannot be the reason something passed.*
+An invalid or missing record means UNDECIDED, and UNDECIDED blocks. That is the central safety
+property: the store can never be the reason something passed.
+
+## Quick start
+
+Python 3.11+. Run it from the `verdictLedger/` folder, as `scripts/serve.ps1` and the
+supervisor sample do, or after `pip install -e .`. The code finds the shared `mcpcommon/`
+package by its position in this repository, and that package is not part of the install, so the
+`zpledger`, `zpledger-mcp` and `signapprove-mcp` entry points work only from an editable install.
 
 ```
-zpledger status
-zpledger genesis <sha>                     # the recording floor
-zpledger inventory commit --ref staged     # exit 1 if anything is short
-zpledger crossref
-zpledger signals
+$env:ZPLEDGER_DATA = "C:\path\to\records.jsonl"     # or pass --data
+python -m core.cli status
+python -m core.cli genesis <sha>                     # the recording floor
+python -m core.cli can-push origin/main..feature --admit unit_tests --admit lint
+python -m core.cli crossref
+python -m core.cli signals
+python -m core.cli evidence-currency --ref HEAD
 ```
 
----
+`--data` and `--repo` are top-level options and go before the subcommand; `--repo` defaults to
+the current directory. The `db-*` commands need `--data` (or `ZPLEDGER_DATA`). Which check types
+must be green is the admission set, which gitRobot owns (`admission(action)` there); the command
+line takes it as repeated `--admit` options on `can-push`, and refuses when none is given.
 
-## ⚠⚠ This server is a MANDATORY dependency of every gated commit and push
+Run the MCP server (streamable HTTP, `127.0.0.1:8011` by default):
 
-When it is down, nothing lands. **That is intentional, not a fault** — the remedy
-is to start it, not to add a bypass. A local fallback write would be the two-route
-design returning through the back door.
+```
+$env:ZPLEDGER_DATA   = "C:\path\to\records.jsonl"
+$env:ZPLEDGER_CONFIG = "C:\path\to\repo\tools\verify"
+$env:ZPLEDGER_REPO   = "C:\path\to\repo"
+python -m ledger_server.server       # or scripts\serve.ps1
+```
 
-The alternative was considered and rejected: "the pipeline must keep working with
-the server down" is an availability escape hatch wearing safety clothing. Unpacked
-it says *the record could not be written, so we proceed anyway.*
+`evidence-currency` is the reference implementation of the Evidence Currency measurement: for
+each check, the share of the files it covers whose recorded result is for the exact bytes at the
+given ref, with stale and never-examined files reported separately. A runnable example is in
+[`examples/evidence-currency/`](examples/evidence-currency/README.md).
 
-**What that buys has to be paid for explicitly:** supervised, health-checked and
-auto-repaired; started as a subprocess in CI; loopback with no interactive auth.
+## A required dependency, by design
 
-## One route, one implementation
+When the ledger is down, gated commits and pushes do not land. That is intentional. The remedy
+is to start the server, not to add a bypass: a local fallback write would be a second route that
+is only used when the first one cannot check anything.
+
+The cost is paid explicitly: the server runs under `mcpSupervisor` (health-checked and
+repaired) and listens on loopback with no interactive
+authentication.
+
+## One write route
 
 | who | how |
 |---|---|
-| checkers, `batch.py`, `hooks.py` | `tools/verify/record.py` — a thin **client**, ~40 lines, stdlib only |
 | agents and humans | the MCP tools |
+| checkers and hook scripts | an MCP client over loopback HTTP |
 
-`record.py` holds **no validation logic**. The rules exist in exactly one place, so
-the mirror defect is not avoided by discipline — it is unrepresentable.
+`client/record.py` is a reference client: standard library only, no validation logic. It shows
+that a stdlib-only client can speak streamable-HTTP MCP (`initialize`,
+`notifications/initialized`, `tools/call`, session id from the `Mcp-Session-Id` header, payload
+on the SSE `data:` line). Port from it rather than copying it over an existing client: a
+project's own client is likely to have grown functions this one does not have.
 
-Measured: a stdlib-only client speaks streamable-HTTP MCP fine (`initialize`,
-`notifications/initialized`, `tools/call`; session id from the `Mcp-Session-Id`
-header; payload on the SSE `data:` line). No `mcp` dependency in the ZP repo, and
-no second write route.
+Because every rule lives in the server, a client cannot drift into a second, weaker copy of
+them.
 
-## ⚠⚠ Exactly one hash, and it is git's
+## Record identity uses git's hash
 
 ```
-id = step@basis#revision          e.g.  check_prose@b5912c5a223c…#0
+id = step@basis#revision          e.g.  unit_tests@b5912c5a223c…#0
 ```
 
-The record key is a **composite of things that already exist**, not a digest over a
-description of them. `basis.value` is a git object hash — a tree sha at commit
-time, a commit sha at push time — so git has already content-addressed the thing
-being judged. A second hash adds no identity the first one did not.
+The key is a composite of things that already exist, not a digest over a description of them.
+`basis.value` is a git object id, so git has already content-addressed the thing being judged.
+`(step, basis, revision)` is unique in the stream (rule V11), so that triple is the primary key
+and everything else is payload. `cost`, `run.started`, `run.id` and `run.config_sha` are fields,
+never key parts.
 
-It follows from V11: `(step, basis, revision)` is unique in the stream, so that
-triple **is** the primary key and everything else is payload determined by it.
+`basis` is the content the check ran against, and it exists at check time:
 
-**What the removed hash was costing.** It required pinning a canonical JSON
-encoding (key order, separators, `ensure_ascii`) so a reimplementation could
-reproduce the digest to re-verify a deposit — and because free prose was in the
-digest, it required a rule forbidding nondeterministic `reason` text. Both were
-solving problems the hash created. A stranger re-verifying a deposit now reads the
-fields; there is nothing to recompute and no encoding contract to honour.
-
-`cost`, `run.started`, `run.id` and `run.policy_sha` are fields, never key parts —
-needed to interpret a verdict, never to identify one.
-
-`basis` is the content the check ran against, and it exists at check time in both
-phases:
-
-| phase | basis | why it exists then |
+| basis | value | when |
 |---|---|---|
-| commit | the staged tree sha (`git write-tree`) | ⚠ the commit sha does **not** exist yet — checks run before the object does |
-| push / tag | the commit sha, or the range | the range is real by then |
-| a declared subset of one tree (`kind: scope`) | `<tree sha>/<run id>` | for MANY disjoint rounds over ONE tree (a burn-down): each round needs its own revision slot, and `revision` is for regrades. The files are the record's subjects. Defined 2026-11-16; any other value shape is refused. |
-| a human signature over exact bytes (`kind: subjects`) | the git tree id of exactly the signed `{path: blob}` set, mode 100644 (`git write-tree` reproduces it; `core.schema.subjects_tree` computes it) | tier `H`, `how: signature` ONLY (Tim, 2026-11-22). The slot is the bytes, so a signature never competes with an agent record for a tree's revision chain, and re-signing the same bytes lands in the same slot. Agent, mechanical and `override` records cannot use it. |
+| `tree` | the staged tree id (`git write-tree`) | commit time; the commit object does not exist yet |
+| `ref` / `range` | a commit id, or a range | push and tag time |
+| `scope` | `<tree id>/<run id>` | many disjoint rounds over one tree (working through a large backlog a slice at a time), each with its own revision slot; the files are the record's subjects. Any other value shape is refused. |
+| `subjects` | the git tree id of exactly the signed `{path: blob}` set, mode 100644 (`core.schema.subjects_tree` computes it) | human signatures only (tier `H`, `how: signature`). A signature never competes with an agent record for a tree's revision chain, and re-signing the same bytes lands in the same slot. |
 
-Verified: `write-tree` before any commit == `rev-parse HEAD^{tree}` after it,
-deterministic, and content-addressed — revert to content that previously passed and
-the verdict already exists. **A pass is about content, not about when.**
+`git write-tree` before a commit equals `rev-parse HEAD^{tree}` after it, so a result is about
+content, not time: revert to content that previously passed and the verdict already exists.
 
-`revision` replaces `supersedes`: an ordinal scoped to one `(step, basis)`, so a
-chain never crosses bases and an accepted FAIL can never be carried onto content it
-was not about. `(step, basis, revision)` is unique, which makes branching
-unrepresentable rather than detected.
+`revision` is an ordinal scoped to one `(step, basis)`, so a chain never crosses bases and an
+accepted FAIL can never be carried onto content it was not about. Branching is unrepresentable
+rather than detected.
 
-## The rules — V1–V13
+A verdict binds `(step, path, git_blob_id)`. It covers exactly the bytes it names, and a FAIL
+indicts only the subset it lists in `failing`.
 
-Each makes a defect this project has already paid for unrepresentable. V1 basis
-stated · V2 no PASS over nothing · V3 real unanimity · V4 inputs exist · V5 no
-anonymous pass · V6 no unactionable block · V7 no smuggled keys · V8 unregistered
-step cannot record · V9 run id · V10 policy sha known · V11 no branching · V12 no
-self-override · V13 depth cap.
+## Validation rules
 
-⚠ **V14 (deterministic `reason`) was retired** along with the hash that required
-it. Prose is payload now — a checker may report whatever is most useful to a human.
+Each rule makes a known failure unrepresentable.
 
-**Every one has a probe that turns the validator red**, plus the **neuter control**:
-stub the rules to return nothing and every probe must go green. Any that stays red
-was testing a proxy rather than the rule.
+| rule | refuses |
+|---|---|
+| V1 | a basis that does not say how it was resolved |
+| V2 | a PASS over an empty subject set |
+| V3 | claimed agreement that is not unanimous over at least `min_passes` runs |
+| V4 | an aggregate referencing records that are not in the stream |
+| V5 | an anonymous human signature |
+| V6 | a FAIL or UNDECIDED with no reason |
+| V7 | unknown top-level keys |
+| V8 | a step not registered in `required.v2.json` |
+| V9 | a record with no run id |
+| V10 | a record whose `run.config_sha` is missing or unknown |
+| V11 | a revision that branches or skips |
+| V12 | an override with no `who`, or overriding your own decision |
+| V13 | a revision past `supersede.max_depth` |
+| V15 | a verdict that omits an exemption file its step declares |
+| V16 | a mechanical PASS without evidence a run produced, or from an unpinned or unapproved producer |
+| V17 | a delegated (AI) verdict that does not name the brief it ran under |
+| V18 | a PASS carrying findings above `ordinary` severity |
+| V19 | a FAIL that does not name what it indicts (`failing`) |
+| V20 | a step whose registry entry declares no producing `module` |
+| V21 | a verdict that names no blob, so it could never be shown stale |
+| V22 | a step dropping `cost.seconds` after reporting it before, or a malformed cost |
+| V23 | a panel verdict whose counts or threshold do not support it |
 
+V14 (deterministic `reason` text) was retired with an earlier content hash; prose is payload.
 
-## `crossref` — auditing for a bypass
+Every rule has a probe that turns the validator red, plus a neuter control: stub the rules to
+return nothing and every probe must go green. A probe that stays red was testing something other
+than its rule. `validate(record)` is a dry run that returns every violation and writes nothing.
 
-Walks `rev-list <genesis>..HEAD`, resolves each commit's tree, and asks whether that
-content was approved. Three findings, in the shape of the question:
+## Can this push? `can_push`, `inventory`, `progress`
+
+`can_push(rev_range, admission)` walks every commit in the range. The admission set, which says
+which check types must be green, belongs to gitRobot (`admission(action)` there), not to the
+ledger; omitting it is refused rather than treated as "everything" or "nothing". The policy's
+`push.bar` decides how intermediate commits are judged: `tip_green` requires the full bar at the
+tip and forgives an intermediate FAIL only when the blobs it indicts are gone at the tip, while
+missing and stale results still block at every commit. `every_commit` requires each commit to be
+complete.
+
+`inventory(action, ref)` gives full per-step detail for one ref. `progress` answers "what blocks
+this, and is it converging" in a few kilobytes; `coverage_gap` and `heal_plan` list what is still
+owed and what to re-run; `owed(base, tip)` lists changed bytes no admitted step has judged.
+
+## `crossref`: auditing for a bypass
+
+Walks `rev-list <genesis>..HEAD`, resolves each commit's tree, and asks whether that content was
+approved.
 
 | finding | meaning |
 |---|---|
-| `NOT_RUN` | no step examined this content — **it bypassed the gate** |
+| `NOT_RUN` | no step examined this content; it bypassed the gate |
 | `INCOMPLETE` | examined, but the required set was short |
-| `NOT_APPROVED` | landed over a `FAIL` or `UNDECIDED` verdict |
+| `NOT_APPROVED` | landed over a FAIL or UNDECIDED verdict |
 
-⚠⚠ **It compares against git, not against gitRobot's audit log, and that was a
-correction.** The first version joined the ledger to `git_ops.jsonl` — but *both are
-written by the sanctioned path*, so a commit made AROUND gitRobot leaves no audit
-row and the join was blind to precisely what it claimed to check. It could only find
-disagreement between two systems that agree by construction. **Git history is the one
-record a bypass cannot avoid writing to.**
+It compares against git history, not against gitRobot's audit log. Both the ledger and that log
+are written by the sanctioned path, so a commit made around gitRobot leaves no row in either and
+a join between them cannot see it. Git history is the one record a bypass cannot avoid writing
+to.
 
-The same correction retires an over-claim: that design said it closed `GRB-2` (a
-dropped `preflight` leaving no verdict and no audit row) "from the other side". Both
-stores were silent *together*, so a join sees nothing. What caught it was a `started`
-row inside gitRobot's own log — detectable from one stream, not two.
+Commits made from a human terminal surface as `NOT_RUN`. That is the audit working, not noise.
 
-⚠ Commits from a human terminal are unaffected by gitRobot's deny rule **by design**,
-so they surface as `NOT_RUN`. That is the audit working, not noise.
+The audit is capped at 500 commits by default (`--limit 0` for all), and truncation is reported.
 
-⚠ Capped at 500 commits by default and **truncation is reported** — a capped audit
-that reads as complete is the defect this server exists to end.
+## Configuration files
 
-## Config, not constants
+If changing a policy means editing logic, it is in the wrong place.
 
-If changing a **policy** means editing **logic**, it is in the wrong place.
-`policy.v1.json` holds thresholds, actions and the genesis floor; `required.v2.json`
-is the type registry. Both live in `tools/verify/` in the ZP repo — **the bar must
-be a reviewable diff in the same history as the work it gates.**
+- `policy.v1.json`: thresholds, the actions, the lock waits, the push bar, coverage rules.
+- `required.v2.json`: the type registry, meaning which steps may record, their scope, and their
+  producing module.
 
-**Required by default.** A registered type binds on every action unless an entry
-says otherwise, and saying otherwise costs a stated `reason`. **A narrowing without
-a reason is ignored and the type stays required** — a typo in an exemption fails
-safe. Inclusion is free; exclusion takes effort.
+They should live in the gated repository (conventionally `tools/verify/`), so a change to the bar
+is a reviewable diff in the same history as the work it gates. Resolution order, per file:
+`ZPLEDGER_POLICY` / `ZPLEDGER_REQUIRED`, then the directory named by `ZPLEDGER_CONFIG`, then the
+ledger's own `config/*.sample.json` as a last resort. A named location that lacks the file is an
+error, never a silent fall-through to another copy.
 
-⚠ A malformed config makes the server serve **nothing** — it never falls back to a
-built-in default, because a built-in default is a second copy of the policy and the
-weaker one is the copy nobody notices.
+The server builds a fresh ledger on every call, so an edit to either file takes effect on the
+next call, with no restart. Treat the files as live the moment they are saved.
+
+`config/loopbreaks.v1.json` is kept in this repository on purpose (override with
+`ZPLEDGER_LOOPBREAKS`). A loop break excludes named paths from a step's scope where the step would
+otherwise judge its own producer (for example a review step grading its own brief), which
+deadlocks: every edit both changes a subject and stales every verdict. Each entry needs a
+reason, who decided, and a review date. Because a loop break narrows a gate, the gated project
+must not be able to author one.
+
+Required by default: a registered type binds on every action unless an entry says otherwise, and
+saying otherwise needs a stated `reason`. A narrowing without a reason is ignored and the type
+stays required, so a typo in an exemption fails safe.
+
+A malformed config makes the server serve nothing: every gated action refuses with the config
+error. It never falls back to built-in defaults, because a built-in default is a second, weaker
+copy of the policy.
 
 ## Concurrency
 
-The writer takes a lock with a **30s bounded wait**; crossing **5s** stamps an
-edge-condition observation on the record and still writes. It never returns
-"locked" — with UNDECIDED blocking, transient contention would become a blocked
+The writer takes a lock with a 30-second bounded wait (`lock.hard_seconds`). Crossing 5 seconds
+(`lock.soft_seconds`) stamps an edge-condition observation on the record and still writes. It
+never returns "locked": with UNDECIDED blocking, transient contention would become a blocked
 commit for nothing.
 
-⚠ The two numbers are coupled: 30s is the supervisor's poll interval, and a wait
-that long is safe **only because every tool is async-offloaded** so the health
-endpoint keeps answering. A test asserts every registered tool is a coroutine.
+The 30 seconds matches the supervisor's health-poll interval, and a wait that long is safe only
+because every tool is `async` and offloaded to a worker thread, so the health endpoint keeps
+answering. A test asserts every registered tool is a coroutine.
 
-("Sole writer process means appends serialise" is false and was corrected: sole
-writer *process* is not sole writer *thread*, and Windows offers no `O_APPEND`
-atomicity to fall back on. One torn line makes the stream unparseable, which fails
-every subsequent query — total, not partial, for a mandatory dependency.)
-
-Since 2026-11-25 the stream has **two writer processes** (this server and
-signApprove, below), so `Store.append` also holds an OS lock on `records.jsonl.lock`
-(`mcpcommon.appendlog.cross_process_lock`) across precheck, write and stamp. Both waits
-share the one 30s bound.
+One writer process is not one writer thread, and Windows offers no atomic `O_APPEND`, so a torn
+line is possible without a lock, and one torn line would make the whole stream unparseable.
+Since signApprove (below) also writes, `Store.append` holds an OS lock on `records.jsonl.lock`
+across precheck, write and stamp; both waits share the one 30-second bound.
 
 ## Storage backends: `jsonl` and `sqlite`
 
 `ZPLEDGER_BACKEND` names the backend; it is never inferred from which files exist.
 
-- **`jsonl`** (the default): `records.jsonl` is the stream and the truth.
-- **`sqlite`** (2026-12-04): the truth is `records.jsonl.sqlite3` (or `ZPLEDGER_DB`), and
-  `records.jsonl` is a **side mirror**: a reference copy, never read back into the ledger.
-  Each distinct subject dict is stored once and each
-  distinct subject list once, so memory follows distinct content rather than history. On the
-  live stream of 2026-12-03 (33,877 records, 996 MB): database 146 MB; one process loading
-  everything plus the inventory index, 310 MB committed (peak 372 MB) against 3,762 MB
-  (peak 4,718 MB) for `jsonl`.
+- `jsonl` (default): `records.jsonl` is the stream and the source of truth.
+- `sqlite`: the truth is `records.jsonl.sqlite3` (or `ZPLEDGER_DB`), and `records.jsonl` is a
+  side mirror, a reference copy that is never read back. Each distinct subject and subject list
+  is stored once, so memory follows distinct content rather than history. On a stream of about
+  34,000 records (996 MB of JSONL), the database was 146 MB, and loading everything took 310 MB
+  against 3.7 GB for `jsonl`.
 
-Byte identity is enforced, not hoped for. `db-import` refuses any non-canonical line and
-installs the database only when its export has the source's exact sha256. Every row keeps
-the sha256 of its exact line, and every rebuilt line is checked against it before it is
-written anywhere.
+Byte identity is enforced. `db-import` refuses any non-canonical line and installs the database
+only when its export has the source's exact sha256. Every row keeps the sha256 of its exact line,
+and every rebuilt line is checked against it before it is written anywhere.
 
-**The mirror** (Tim, 2026-12-04: "a copy available for reference in a month's time. If we
-find out there's a problem"). The supervisor runs `db-mirror` as its own process every
-minute; no server writes it. It only ever grows. Bytes already in it are never rewritten, and
-if the database stops agreeing with what the mirror recorded (an emergency edit, a lost row,
-damage), it refuses and names the first differing line. Before every backup,
-`db-mirror --verify` compares every line with its row rebuilt from the database, and the
-backup pushes the mirror only if that passes and the committed parts hash to what was
-verified. Measured on the live data: a routine run takes 0.35 s, a verify run 12 s.
+The mirror is written by the supervisor running `db-mirror` as its own process every minute; no
+server writes it. It only grows. If the database stops agreeing with what the mirror already
+holds (an emergency edit, a lost row, damage), it refuses and names the first differing line.
+Before every backup, `db-mirror --verify` compares every line with its row rebuilt from the
+database, and the backup pushes the mirror only if that passes.
 
     python -m core.cli --data <records.jsonl> db-import          # once; byte-identical or refused
     python -m core.cli --data <records.jsonl> db-mirror [--verify]
     python -m core.cli --data <records.jsonl> db-export --dest X # a fresh full copy, verified
     python -m core.cli --data <records.jsonl> db-verify          # structural check, exit 1 on a problem
 
-A wrong mix refuses rather than guesses: `jsonl` with a database present (the file may be a
-stale export), or `sqlite` with no database beside a non-empty `records.jsonl`.
+A wrong mix refuses rather than guesses: `jsonl` with a database present (the file may be a stale
+export), or `sqlite` with no database beside a non-empty `records.jsonl`.
 
-**Emergency edits** are possible and never silent. Triggers refuse UPDATE and DELETE of
-content from every connection, as a guard rail against accidents, not a lock. To restore:
-stop verdictLedger and signApprove, `DROP TRIGGER records_no_content_update`, edit the row
-(`body` is canonical JSON text; subjects live in `atoms`/`sets`, shared between records), and
-recreate the trigger (its text is in `core/sqlstore.py` `SCHEMA`). `verify_integrity` then
-reports `MODIFIED` and names the rows, and the breach stays until a person runs
-`python -m core.cli integrity-ack --who <name> --reason <why>`, which re-stamps every hash
-over the content as it now is.
+Emergency edits are possible and never silent. Triggers refuse UPDATE and DELETE of content from
+every connection, as a guard rail against accidents rather than a lock. To edit: stop
+verdictLedger and signApprove, `DROP TRIGGER records_no_content_update`, edit the row (`body` is
+canonical JSON text; subjects live in `atoms`/`sets`, shared between records), and recreate the
+trigger (its text is in `core/sqlstore.py` `SCHEMA`). `verify_integrity` then reports `MODIFIED`
+and names the rows, and the breach stays reported until a person runs
+`python -m core.cli integrity-ack --who <name> --reason <why>`. That command is deliberately
+CLI-only, so an agent calling the server cannot clear its own alarm.
 
-## Human records are queued here and written only on approval
+## Human records are queued, and written only on approval
 
-`who` is never verified, so a `signature` or `override` written straight to this server
-is indistinguishable from one an agent wrote as Tim. Since 2026-11-25 (Tim's ruling,
-publishRobot's shape) `sign`, `override` and any `append` with one of those `how`
-values **refuse** on :8011. The route:
+`who` is never verified, so a `signature` or `override` written straight to the ledger would be
+indistinguishable from one an agent wrote in a person's name. So `sign`, `override` and any
+`append` with one of those `how` values refuse on the main server (:8011). The route:
 
-    queue_sign / queue_override   :8011, any session. Dry-runs the record (refuses here
-                                  if the validator would) and queues the fields + sha256.
-                                  WRITES NO RECORD.
+    queue_sign / queue_override   :8011. Dry-runs the record (refuses if the validator would)
+                                  and queues the fields plus a sha256. Writes no record.
     pending_signatures            :8011. Every queued entry, every field.
     withdraw_signature            :8011. The entry can never be approved.
-    approve_signature             signApprove :8015 ONLY. Restates every field; refuses
-                                  any difference; writes the record once, with
-                                  run.id `signapprove-<queue id>` and run.env naming the
-                                  queue id and payload hash.
+    approve_signature             signApprove :8015 only. Restates every field, refuses any
+                                  difference, and writes the record once, with run.id
+                                  `signapprove-<queue id>` and run.env naming the queue id and
+                                  payload hash.
 
-signApprove is the only process that opens `Ledger(human_route=True)` (a test scans for
-any other call). Like publishApprove, what makes approval hold is outside this repo:
-register it `--scope local` from the approving project only, with an `ask` rule on
-`mcp__signApprove__approve_signature`. Genesis is unaffected; it is the server's own
-floor marker, not a person's signature.
+signApprove is the only process that opens `Ledger(human_route=True)`, and a test scans for any
+other call. What makes approval hold is outside this repository: register signApprove
+(`--scope local`) only in the project the approving human works from, with an `ask` permission
+rule on `mcp__signApprove__approve_signature`, so every call prompts the human with the full
+record. Run it with the same `ZPLEDGER_*` environment as the main server so both read one stream,
+one config and one queue. `genesis` is unaffected: it is the ledger's own floor marker, not a
+person's signature.
 
 ## Absent by design
 
-No `delete`, `edit`, `update`, `force`, `skip_validation`, `set_verdict`, bulk
-import, or raw `passthrough` — asserted by a test over the tool registry.
+No `delete`, `edit`, `update`, `force`, `skip_validation`, `set_verdict`, bulk import, or raw
+`passthrough`, asserted by a test over the tool registry. A wide FAIL is corrected with
+`narrow(record_id, failing)`, which appends a narrower record rather than editing one.
 
 ## Layout
 
 ```
 verdictLedger/
-  core/      schema · config · validate · store · ledger · inventory · crossref · signals · render · cli
-  ledger_server/  server.py          # thin FastMCP transport, module path is load-bearing
-  signapprove_server/  server.py     # :8015, approve_signature only; registered for one project
-  config/    policy.v1.json  required.v2.json   # shipped copies; ZPLEDGER_CONFIG points at ZP's
-  client/    record.py                          # installed as tools/verify/record.py
-  data/      records.jsonl                      # append-only, gitignored
+  core/                schema  config  validate  store  sqlstore  ledger  inventory  canpush
+                       crossref  signals  signqueue  render  cli
+  ledger_server/       server.py, inputs.py, results.py   # thin FastMCP transport, :8011
+  signapprove_server/  server.py                          # :8015, approve_signature only
+  config/              policy.v1.sample.json  required.v2.sample.json  loopbreaks.v1.json
+  client/              record.py                          # reference client
+  data/                records.jsonl                      # append-only, gitignored
+  examples/            evidence-currency/
 ```
 
-⚠⚠ The MCP package is `ledger_server/` — never `mcp_server/` (sjv) or
-`gitrobot_server/` (gitRobot). The supervisor matches on process name plus a
-command-line substring **and a repair force-kills every machine-wide match**, so a
-shared module path is actively collateral-killing.
+The MCP package is `ledger_server`, never `mcp_server` (structuredJsonValidator) or
+`gitrobot_server` (gitRobot). The supervisor matches processes by name plus a command-line
+substring, and a repair force-kills every match on the machine, so a shared module path would let
+one server's repair kill another.
 
-| env var | default |
-|---|---|
-| `ZPLEDGER_DATA` | `data/records.jsonl` |
-| `ZPLEDGER_CONFIG` | directory holding both config files (ZP's `tools/verify`) |
-| `ZPLEDGER_GITOPS` | gitRobot's `git_ops.jsonl`, for `crossref` |
-| `ZPLEDGER_HOST` / `ZPLEDGER_PORT` | `127.0.0.1` / **8011** |
-| `ZPLEDGER_RUN` | the pipeline's run id, exported per invocation |
+| env var | default | purpose |
+|---|---|---|
+| `ZPLEDGER_DATA` | `data/records.jsonl` | the stream (or its mirror under `sqlite`) |
+| `ZPLEDGER_CONFIG` | unset | directory holding `policy.v1.json` and `required.v2.json` |
+| `ZPLEDGER_POLICY` / `ZPLEDGER_REQUIRED` | unset | per-file overrides |
+| `ZPLEDGER_LOOPBREAKS` | `config/loopbreaks.v1.json` | the loop-break register |
+| `ZPLEDGER_REPO` | none usable for the server; current directory for the CLI | the git repository whose content is judged |
+| `ZPLEDGER_BACKEND` / `ZPLEDGER_DB` | `jsonl` / `<data>.sqlite3` | storage backend |
+| `ZPLEDGER_SIGNQUEUE` | `signqueue/` beside the stream | the human-record queue |
+| `ZPLEDGER_HOST` / `ZPLEDGER_PORT` | `127.0.0.1` / `8011` | main server |
+| `SIGNAPPROVE_HOST` / `SIGNAPPROVE_PORT` | `127.0.0.1` / `8015` | signApprove |
+| `ZPLEDGER_ACTOR` | `mcp` for the server and the sign queue; `operator` as the `who` of a `genesis` record | actor recorded on writes |
+| `ZPLEDGER_RUN` | unset | the pipeline's run id, exported per invocation |
+| `ZPLEDGER_URL` / `ZPLEDGER_TIMEOUT` | `http://127.0.0.1:8011/mcp` / `45` | used by `client/record.py` |
 
-## Status: what is built
+Always set `ZPLEDGER_REPO` for the server; its built-in default is the author's own checkout.
 
-Built and running: config loader (fail-closed), schema and identity, V1–V13 with
-probes, the append-only store with the bounded-wait lock, genesis, `sign`/`override`,
-`validate`/`get`/`find`/`render`, `requirements`/`policy`, `inventory`, `coverage`,
-`crossref` P1–P4, six signal families, the CLI, the MCP server, and the stdlib client.
+## Status and known limits
 
-**60 tests.** Not yet built: the remaining signal families (flake, disagreement,
-escalation, time-to-clear, suppression growth, cost, first-failure latency), and the
-gitRobot side of the join — its commit rows must capture the tree sha and the
-inventory id, without which P1/P2 have nothing to join to.
+Built and running: the fail-closed config loader, schema and identity, V1 to V23 (V14 retired)
+with probes, the append-only store with the bounded-wait lock, both storage backends, genesis,
+the human-record queue and signApprove, `validate`, `get`, `find`, `render`, `requirements`,
+`policy`, `inventory`, `progress`, `coverage`, `coverage_gap`, `heal_plan`, `can_push`, `owed`,
+`crossref`, `evidence-currency`, the CLI, the MCP server and the reference client.
+
+Signal families computed today: coverage gap, never fired, repeat subject, basis drift, edge
+condition, unmeasured cost, overturn. Not yet built: flake, disagreement, escalation,
+time-to-clear, suppression growth, first-failure latency.
+
+Limits:
+
+- `who` on a record is not authenticated; the human-record queue and the `ask` rule are what
+  make a signature attributable.
+- The config files are read from disk on every call, so an uncommitted edit to them changes the
+  bar for every caller immediately, including a push already being evaluated.
+- `crossref` reports what landed without a verdict; it does not prevent it. Prevention is
+  gitRobot's job and branch protection's.
+
+## Tests
+
+```
+python -m pytest -q          # about 30 seconds
+```

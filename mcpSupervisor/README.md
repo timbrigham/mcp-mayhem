@@ -3,9 +3,8 @@
 A keep-alive watchdog for local MCP servers on Windows. One scheduled task polls every
 server listed in a manifest, and repairs anything that has stopped responding.
 
-It is a general-purpose supervisor that happens to live here: two of the servers it
-manages are this repo's own subprojects (`structuredJsonValidator`, `gitRobot`), but it
-is not limited to them. See "Adding your own servers" below.
+It is a general-purpose supervisor that happens to live here. Every entry in the sample is one
+of this repo's own servers, but it is not limited to them; see "Adding your own servers" below.
 
 ## Setup
 
@@ -13,8 +12,9 @@ The manifest is machine-specific and deliberately untracked. Create yours from t
 
     Copy-Item .\mcp-servers.sample.json .\mcp-servers.json
 
-The sample ships working entries for `sjv` (port 8000) and `gitRobot` (port 8010) that run
-as-is from a fresh clone. Edit it for your machine, then register the scheduled task:
+The sample ships entries for this repo's servers (`sjv` on 8000, `gitRobot` on 8010,
+`verdictLedger` on 8011, and the others on 8012 to 8017). Edit it for your machine, then
+register the scheduled task:
 
     .\mcp.ps1 install
 
@@ -24,7 +24,8 @@ launches inherit your user-scope environment variables.
 
 ## Commands
 
-    .\mcp.ps1 status              # table: name, port, health, listener pid, uptime
+    .\mcp.ps1 status              # table: name, port, health, listener pid, uptime,
+                                  # then the age of the last backup that reached the remote
     .\mcp.ps1 start   <name>      # also: stop, restart
     .\mcp.ps1 logs    <name>      # tail that server's stdout/stderr
     .\mcp.ps1 once                # one supervision pass, then exit
@@ -69,9 +70,35 @@ set, rather than starting a broken process.
 ## Health checks
 
 Layered, in order: is anything listening on the port; for `proxyWithChild`, is the required
-child process alive; then an HTTP probe. Any HTTP status counts as alive, including 4xx -
-MCP endpoints commonly return 406 to a bare GET, and only a connection-level failure means
-the server is actually down.
+child process alive; then an HTTP GET with a 5-second timeout. Any HTTP status counts as alive,
+including 4xx: MCP endpoints commonly return 406 to a bare GET. A connection failure or a
+timeout counts as a miss.
+
+A server that is still listening but misses the probe is treated as busy, not dead: the poll
+loop restarts it only after `httpMissesBeforeRestart` consecutive misses (manifest top level,
+default 3). If nothing is listening on the port at all, it is restarted on the first poll.
+`mcp.ps1 start` restarts on the first miss.
+
+## Backups
+
+The supervisor also backs up a git repository of run data, by default and with no manifest
+keys needed. Every `backupMinutes` (manifest
+top level, default 30) it commits and pushes the repository at `backupRepo` (default
+`..\.mcp-local` beside this folder; `${McpRoot}` is allowed). The backup never stops the poll
+loop, and every outcome, including failures, is written to `last-backup.json` in that
+repository.
+
+Per server, two optional jobs run the server's own command as a separate process:
+
+- `backupExport` (`{"args": [...]}`) runs before every backup. It must print `sha256` and
+  `dest`, and the backup commits only if the file to be committed carries that hash. If an
+  export fails, nothing is committed.
+- `sideJob` (`{"args": [...], "everyTicks": N}`) runs every N polls, for routine work such as
+  appending to a mirror file.
+
+Oversized files are committed in parts rather than whole. `status` reports how long ago a backup
+last reached the remote, in red if it never has or if it is more than three intervals old. A
+local commit whose push failed does not count.
 
 ## Logs
 
@@ -83,4 +110,4 @@ There is **no log rotation**. `logs/` grows without bound; prune it periodically
 
 ## Tests
 
-None yet. This is the only subproject here without a test suite.
+    python -m pytest -q
