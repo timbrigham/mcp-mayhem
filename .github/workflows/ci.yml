@@ -1,0 +1,137 @@
+# CI for mcp-mayhem.
+#
+#   nist      The three NIST AI Metrology reference implementations, one job each, labelled with the
+#             submission it backs. Each runs on its published demo data and checks every documented
+#             number, then plants defects (ci/nist_gate.py --controls) that MUST turn a check red.
+#             The submissions cite the frozen tag nist2026.1; this shows the current code still
+#             meets the same numbers. Linux on Python 3.11 (the floor the READMEs state) and
+#             Windows on 3.12 (the machine the fleet runs on).
+#   servers   Every server's own test suite, on Windows, where the fleet runs (mcpSupervisor is
+#             PowerShell). Measured 2026-12-14 in a fresh clone with no server running: all ten
+#             suites green, 2,095 tests.
+#   hygiene   This repository is public: no personal home paths, no personal email, nothing
+#             tracked under the private .mcp-local/ folder.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  nist:
+    name: "NIST #${{ matrix.pr }} ${{ matrix.label }} (${{ matrix.os }}, py${{ matrix.python }})"
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        method:
+          - evidence-currency
+          - inventory-fidelity
+          - guard-coverage
+        os: [ubuntu-latest, windows-latest]
+        include:
+          - method: evidence-currency
+            label: Evidence Currency
+            pr: 25
+            folder: verdictLedger
+            tests: tests/test_evidence_currency.py
+          - method: inventory-fidelity
+            label: AI Inventory Fidelity
+            pr: 26
+            folder: inventoryFidelity
+            tests: tests
+          - method: guard-coverage
+            label: Incident-Driven Guard Coverage
+            pr: 27
+            folder: guardCoverage
+            tests: tests
+          - os: ubuntu-latest
+            python: "3.11"
+          - os: windows-latest
+            python: "3.12"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install test runner
+        run: python -m pip install --quiet "pytest>=8.0"
+      - name: Method checks on the demo data, with planted-defect controls
+        shell: bash
+        run: python ci/nist_gate.py ${{ matrix.method }} --controls --summary "$GITHUB_STEP_SUMMARY"
+      - name: The method's own test suite
+        working-directory: ${{ matrix.folder }}
+        run: python -m pytest -q ${{ matrix.tests }}
+
+  servers:
+    name: "Server tests: ${{ matrix.server }}"
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        server:
+          - gitRobot
+          - verdictLedger
+          - structuredJsonValidator
+          - inventoryFidelity
+          - guardCoverage
+          - notesSearch
+          - publishRobot
+          - reservoirSearch
+          - mcpSupervisor
+          - voiceRobot
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Git identity for tests that make commits
+        run: |
+          git config --global user.name "ci"
+          git config --global user.email "ci@example.invalid"
+          git config --global init.defaultBranch main
+      - name: Install dependencies
+        shell: bash
+        run: |
+          python -m pip install --quiet "pytest>=8.0" "mcp>=1.27,<2" "jsonschema>=4.20"
+          if [ "${{ matrix.server }}" = voiceRobot ]; then
+            python -m pip install --quiet -e "./voiceRobot[dev]"
+          fi
+      - name: Test suite
+        working-directory: ${{ matrix.server }}
+        run: python -m pytest -q
+
+  hygiene:
+    name: "Hygiene: nothing private in a public repo"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: No personal home paths or personal email in tracked files
+        run: |
+          # placeholder home folders in samples and docs ("C:\\Users\\you\\...") are allowed
+          hits=$(git grep -n -I -E '[A-Za-z]:[\\/]+Users[\\/]+[A-Za-z]|/home/[a-z][a-z0-9_-]*/|gmail\.com' \
+                 | grep -v -E 'Users[\\/]+(you|USER|username|<user>)[\\/]' || true)
+          if [ -n "$hits" ]; then
+            echo "$hits"
+            echo "::error::tracked files contain a personal path or email (listed above)"
+            exit 1
+          fi
+      - name: Nothing tracked under the private .mcp-local folder
+        run: |
+          if [ -n "$(git ls-files .mcp-local)" ]; then
+            git ls-files .mcp-local
+            echo "::error::files under .mcp-local/ are tracked"
+            exit 1
+          fi
