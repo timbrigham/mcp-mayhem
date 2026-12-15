@@ -33,6 +33,8 @@
         }
       },
       "requiredEnv": [],
+      "_backupExport": "2026-12-15: the registry and its audit log had NO off-machine copy (data/* is gitignored in the public repo). This copies them, verified as a consistent pair (registry sha256 == last audit resulting_sha256), into the private run-data repo before each backup; a mismatch exits 3 and commits nothing.",
+      "backupExport": { "args": ["-m", "core.cli", "--data", "${McpRoot}\\..\\structuredJsonValidator\\data\\registry.json", "backup-export", "--dest", "${McpRoot}\\..\\.mcp-local\\sjv"] },
       "identity": {
         "processName": "python*.exe",
         "cmdlineMatch": "mcp_server.server"

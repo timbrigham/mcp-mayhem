@@ -671,7 +671,14 @@ function Invoke-McpBackup {
     [string]$Reason = 'scheduled',
     # the manifest, so servers that declare `backupExport` are exported first. ⚠ Omitting it
     # skips the exports, which is only right for a repo with no exported streams.
-    [object]$Manifest = $null
+    [object]$Manifest = $null,
+    # SET FOR ANY REPO THAT IS NOT THE RUN-DATA REPO. The two stream steps below scan EVERY
+    # *.jsonl under -RepoPath, and the split step WRITES: it cuts files over 50 MB into .parts\
+    # folders and appends to .gitignore. Measured 2026-12-15: pointed at ~\.claude, whose
+    # projects\ hold gigabytes of session transcripts, a manual pass sat scanning for over two
+    # minutes before it was stopped, and would have split them. Those steps exist for the
+    # append-only server streams, which live only in the run-data repo.
+    [switch]$NoStreams
   )
   $marker = Join-Path $RepoPath 'last-backup.json'
   $result = [ordered]@{
@@ -702,7 +709,7 @@ function Invoke-McpBackup {
       }
     }
 
-    $intact = Test-McpStreamIntact -RepoPath $RepoPath
+    $intact = if ($NoStreams) { [pscustomobject]@{ Ok = $true } } else { Test-McpStreamIntact -RepoPath $RepoPath }
     if (-not $intact.Ok) {
       # Not an error. A torn tail means a write was in flight; the next round gets it.
       $result.skipped = "$($intact.File) ends mid-record (a write was in flight) - skipping, the stream is append-only so nothing is lost"
@@ -712,7 +719,7 @@ function Invoke-McpBackup {
 
     # ⛔ Before staging: an oversized stream must reach git as parts, never whole. See
     # Split-McpLargeStream. It THROWS on an unsplittable record, which lands in the catch below.
-    $null = Split-McpLargeStream -RepoPath $RepoPath
+    if (-not $NoStreams) { $null = Split-McpLargeStream -RepoPath $RepoPath }
 
     foreach ($e in $exported) {
       if (-not (Test-McpExportCarried -Dest $e.Dest -Sha256 $e.Sha256)) {

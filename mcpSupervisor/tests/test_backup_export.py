@@ -169,3 +169,28 @@ def test_side_job_keeps_the_mirror_current_on_its_own_ticks(tmp_path):
     _ps(run.format(4))
     lines = data.read_bytes().splitlines()
     assert len(lines) == 6 and json.loads(lines[-1])["id"] == "s@b9#0"
+
+
+def test_no_streams_backs_up_a_config_repo_without_touching_its_large_jsonl(tmp_path):
+    """2026-12-15: ~/.claude joined the backup as an extra repo. Its projects/ hold gigabytes of
+    session transcripts, and the stream steps would scan every *.jsonl and SPLIT those over 50 MB
+    into .parts/ folders while appending to .gitignore. -NoStreams must skip both."""
+    remote = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True)
+    repo = tmp_path / "cfg"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    _git(repo, "remote", "add", "origin", str(remote))
+    gitignore = "/big/\n"
+    (repo / ".gitignore").write_text(gitignore, encoding="utf-8")
+    (repo / "big").mkdir()
+    big = repo / "big" / "transcript.jsonl"
+    big.write_bytes(b'{"x": 1}\n' * (60 * 1024 * 1024 // 9))      # over the 50 MB split threshold
+    (repo / "notes.md").write_text("memory\n", encoding="utf-8")
+
+    out = _ps(f"(Invoke-McpBackup -RepoPath '{repo}' -Reason test -NoStreams) | ConvertTo-Json -Compress")
+    result = json.loads(out[out.index("{"):])
+
+    assert result["committed"] and result["pushed"], result
+    assert not (repo / "big" / "transcript.jsonl.parts").exists()
+    assert (repo / ".gitignore").read_text(encoding="utf-8") == gitignore
+    assert "notes.md" in _git(remote, "ls-tree", "-r", "--name-only", "HEAD")

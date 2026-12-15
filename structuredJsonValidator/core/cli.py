@@ -180,6 +180,64 @@ def cmd_check_head(args) -> int:
     return 0 if report["ok"] else 1
 
 
+def cmd_backup_export(args) -> int:
+    """Copy the registry and its audit log, as ONE consistent pair, into a backup directory.
+
+    Added 2026-12-15 after a restore drill found the registry (37 MB) and its audit log had NO
+    off-machine copy: `data/*` is gitignored in this public repo. The supervisor runs this before
+    each backup of the private run-data repo, so the pair travels with the ledger and the audit.
+
+    ⚠ A PAIR, NOT TWO FILES. The registry is replaced atomically and the audit is appended, by
+    separate writes, so a copy taken between them would pair a registry with an audit that does
+    not describe it. Consistency is CHECKED, not assumed: the registry's sha256 must equal the
+    last audit record's `resulting_sha256`, the same test `verify-integrity` applies. A mismatch
+    is retried briefly (a write was in flight), then reported as exit 3 (could not decide), never
+    as a copy: an unverified backup reads as success right up until it is restored.
+
+    Prints `{"dest", "sha256", "records"}`, which is the supervisor's export contract.
+    """
+    import hashlib
+    import os
+    import time
+    from pathlib import Path
+
+    from core.audit import default_audit_path
+
+    data = Path(args.data)
+    audit = default_audit_path(data)
+    dest = Path(args.dest)
+    for attempt in range(10):
+        audit_bytes = audit.read_bytes()
+        data_bytes = data.read_bytes()
+        lines = [ln for ln in audit_bytes.split(b"\n") if ln.strip()]
+        if not lines:
+            print(f"no audit log at {audit}: the registry is unmanaged", file=sys.stderr)
+            return 1
+        sha = hashlib.sha256(data_bytes).hexdigest()
+        if json.loads(lines[-1]).get("resulting_sha256") == sha and audit.read_bytes() == audit_bytes:
+            break
+        time.sleep(0.5)
+    else:
+        print("registry and audit log disagree after 10 tries (a write in flight, or drift: "
+              "run verify-integrity)", file=sys.stderr)
+        return 3
+
+    dest.mkdir(parents=True, exist_ok=True)
+    targets = ((dest / data.name, data_bytes), (dest / audit.name, audit_bytes))
+    for path, blob in targets:
+        tmp = path.with_name(path.name + ".tmp")
+        with open(tmp, "wb") as fh:
+            fh.write(blob)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    if hashlib.sha256((dest / data.name).read_bytes()).hexdigest() != sha:
+        print("the copy does not hash to the verified registry", file=sys.stderr)
+        return 1
+    print(json.dumps({"dest": str(dest / data.name), "sha256": sha, "records": len(lines)}))
+    return 0
+
+
 # -- parser -------------------------------------------------------------------
 
 def build_parser() -> argparse.ArgumentParser:
@@ -214,6 +272,11 @@ def build_parser() -> argparse.ArgumentParser:
     e = sub.add_parser("export", help="publish the full validated registry to a path")
     e.add_argument("--to", required=True, help="destination path for the deterministic dump")
     e.set_defaults(func=cmd_export)
+
+    b = sub.add_parser("backup-export",
+                       help="copy the registry and its audit log, verified as a consistent pair")
+    b.add_argument("--dest", required=True, help="backup directory (the private run-data repo)")
+    b.set_defaults(func=cmd_backup_export)
 
     c = sub.add_parser("check-head",
                        help="check the registry against the source tree (drift -> exit 1)")

@@ -74,9 +74,17 @@ $tick = 0
 $backupMins = if ($manifest.PSObject.Properties.Name -contains 'backupMinutes') { [int]$manifest.backupMinutes } else { 30 }
 $backupRepo = if ($manifest.PSObject.Properties.Name -contains 'backupRepo') { Resolve-McpToken $manifest.backupRepo } else { Join-Path $PSScriptRoot '..\.mcp-local' }
 $backupEvery = [Math]::Max(1, [int][Math]::Round(($backupMins * 60) / $poll))
+# ⭐ MORE REPOS ON THE SAME SCHEDULE, added 2026-12-15 after a restore drill found Claude's memory and
+# config had no copy anywhere. Each is committed and pushed like the run-data repo, but WITHOUT the
+# manifest: server exports belong to the run-data repo only. Each gets its own last-backup.json, so a
+# failing one is reported on its own rather than hidden behind a green run-data backup.
+$extraBackupRepos = @()
+if ($manifest.PSObject.Properties.Name -contains 'extraBackupRepos') {
+  $extraBackupRepos = @($manifest.extraBackupRepos | ForEach-Object { Resolve-McpToken ([string]$_) })
+}
 $lastBackupTick = 0
 
-Write-McpLog "supervisor starting (pid $PID, poll ${poll}s, $($manifest.servers.Count) servers, backup every ${backupMins}m -> $backupRepo)"
+Write-McpLog "supervisor starting (pid $PID, poll ${poll}s, $($manifest.servers.Count) servers, backup every ${backupMins}m -> $backupRepo$(if ($extraBackupRepos) { ' + ' + ($extraBackupRepos -join ', ') }))"
 
 try {
   while ($true) {
@@ -126,6 +134,9 @@ try {
     if (($tick - $lastBackupTick) -ge $backupEvery) {
       $lastBackupTick = $tick
       $null = Invoke-McpBackup -RepoPath $backupRepo -Reason "supervisor tick $tick" -Manifest $manifest
+      foreach ($extra in $extraBackupRepos) {
+        $null = Invoke-McpBackup -RepoPath $extra -Reason "supervisor tick $tick" -NoStreams
+      }
     }
     Start-Sleep -Seconds $poll
   }
