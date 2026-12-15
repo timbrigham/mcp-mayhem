@@ -413,6 +413,13 @@ async def push(branch: str, reason: str, repo_mode: str = "main") -> ReceiptResu
     required there — demanding a verdict from a pipeline that does not exist would make the
     operation permanently unreachable rather than safe. Reason and audit still apply.
 
+    Since 2026-12-15 a '.claude-local' push FETCHES FIRST, and when origin/<branch> has commits
+    the local branch lacks (a scheduled cloud job commits there daily) it MERGES them in (--no-ff)
+    before pushing; the receipt's `integrated` names the count, the incoming paths and the merge
+    commit. It refuses instead, changing nothing, when the fetch fails, <branch> is not checked
+    out, anything is staged, an incoming path has uncommitted work here, or the merge conflicts.
+    Main-repo pushes never do this.
+
     RETURNS IMMEDIATELY WITH A run_id — POLL push_status(). The pre-push hook re-runs the full
     pipeline as the backstop, and that outlives the client's 300s call window. Held open, the call
     is abandoned mid-push and the audit records nothing. Same split preflight() has had since

@@ -1656,6 +1656,17 @@ class GitRobot:
                 reason=reason, target=target, refusal_class="operational"
             )
 
+        # ⭐ THE NESTED REPO TAKES THE REMOTE'S COMMITS IN BEFORE IT PUSHES. Added 2026-12-15 on
+        # Tim's ruling. A scheduled cloud job commits "Daily job leads" straight to the nested
+        # repo's remote every day, while this machine pushes only when a session backs up — so
+        # the remote was ahead almost every time, and the backup was rejected non-fast-forward.
+        # `merge` has no `repo_mode` (it is the MAIN repo's gated verb), so a session had no
+        # mediated route out and the backup simply stopped. Only the nested repo gets this:
+        # main's pushes stay exactly as they were.
+        integrated = None
+        if repo_mode != "main":
+            integrated = self._integrate_remote(target, branch, args, reason=reason)
+
         # ⚠⚠ `target`, NEVER `self.git` — THE RECEIPT MUST NAME THE REPO THAT MOVED.
         # `self.git` is always the MAIN repository; `target = self._target(repo_mode)` is the
         # one being pushed. These five reads used `self.git` regardless of `repo_mode`, so a
@@ -1774,6 +1785,8 @@ class GitRobot:
             extra = {"output": result.output, "ok": result.ok, "run_id": run_id,
                      "remote_url": remote_url,
                      "not_published": not_published}
+            if integrated is not None:
+                extra["integrated"] = integrated
             if published is True:
                 # ⚠ The DECISION stays `failed`: git failed, and an audit row must record the
                 # operation that happened rather than the one we wish had. What changes is that
@@ -1829,6 +1842,7 @@ class GitRobot:
                 # the first place a RE-POINTED remote would be believed, and `branch` alone
                 # cannot tell a caller where the branch is going. See the audit row above.
                 "remote_url": remote_url,
+                "integrated": integrated,
                 "inventory": None if inv is None else inv.get("line"),
                 "note": ("the push is running in the background; poll push_status(). The "
                          "pre-push hook re-runs the full pipeline as the backstop, measured "
@@ -1836,6 +1850,103 @@ class GitRobot:
                          "LLM calls inside it, not a constant: measured over 47 recorded runs, "
                          "median 672s, min 26s, max 1800s (the budget, i.e. a timeout). Read a "
                          "receipt, never this sentence, for what a given run cost.")}
+
+    def _integrate_remote(self, target, branch: str, args: dict, *,
+                          reason: Optional[str]) -> dict:
+        """Fetch the nested repo's remote and merge `origin/<branch>` into `<branch>` if it is ahead.
+
+        Returns what happened, for the receipt: ``{"behind": 0}`` when there was nothing to take
+        in, otherwise the count, the incoming paths and the merge commit. Refuses, and leaves the
+        repo exactly as it was, when:
+
+          · the remote cannot be fetched — "could not ask" is not "nothing new" (absence is
+            never success), so the push does not go ahead on a guess;
+          · `branch` is not the checked-out branch — a merge lands on HEAD, so merging anything
+            else would integrate the wrong branch;
+          · something is STAGED — git would sweep the index into the merge commit;
+          · an incoming path has uncommitted changes, or is untracked here — that is another
+            session's work in progress, and the merge would overwrite it or refuse half-way;
+          · the merge conflicts — it is aborted and the conflict is named.
+
+        ⚠ A MERGE, NOT A REBASE, DELIBERATELY. The nested repo's working tree routinely holds
+        other sessions' uncommitted files (measured 2026-12-15: 17 of them). A rebase needs a
+        clean tree, so it would have to stash and restore work this push does not own. A merge
+        touches only the incoming paths, which the check above has just shown are clean.
+        """
+        fetched = target.run(["fetch", "origin"], timeout=120)
+        if not fetched.ok:
+            raise self._refuse(
+                "push", args,
+                f"could not fetch the remote, so whether it is ahead is unknown: "
+                f"{fetched.output.strip()[:300]}",
+                "Fix the remote (network, credentials) and push again. The push did not run.",
+                reason=reason, target=target, refusal_class="operational")
+        remote_ref = f"refs/remotes/origin/{branch}"
+        if target.run(["rev-parse", "--verify", "--quiet", remote_ref]).exit_code != 0:
+            return {"behind": 0, "note": f"origin has no {branch!r} yet; nothing to take in"}
+        counted = target.run(["rev-list", "--count", f"{branch}..{remote_ref}"])
+        behind = int((counted.stdout or "0").strip() or 0)
+        if behind == 0:
+            return {"behind": 0}
+
+        if target.branch() != branch:
+            raise self._refuse(
+                "push", args,
+                f"origin/{branch} has {behind} commit(s) {branch!r} lacks, and {branch!r} is not "
+                f"the checked-out branch ({target.branch()!r}), so they cannot be merged in here.",
+                f"Check out {branch!r} in the nested repo, then push again.",
+                reason=reason, target=target, refusal_class="operational")
+        staged = target.run(["diff", "--cached", "--name-only"]).stdout.split()
+        if staged:
+            raise self._refuse(
+                "push", args,
+                f"origin/{branch} is {behind} commit(s) ahead and must be merged in first, but "
+                f"{len(staged)} path(s) are staged and would be swept into the merge commit: "
+                f"{staged[:10]}",
+                "Commit the staged work, or unstage it, then push again.",
+                reason=reason, target=target, refusal_class="operational")
+        incoming = target.run(["diff", "--name-only", f"{branch}...{remote_ref}"]).stdout.split("\n")
+        incoming = [p for p in (x.strip() for x in incoming) if p]
+        dirty = set()
+        for line in target.run(["status", "--porcelain", "--untracked-files=all"]).stdout.split("\n"):
+            if len(line) > 3:
+                dirty.add(line[3:].strip().strip('"').split(" -> ")[-1])
+        clash = sorted(set(incoming) & dirty)
+        if clash:
+            raise self._refuse(
+                "push", args,
+                f"origin/{branch} is {behind} commit(s) ahead, and its changes touch path(s) "
+                f"with uncommitted work here: {clash[:10]}. Merging would overwrite it.",
+                "Commit or move that work first (another session may own it — ask), then push "
+                "again.",
+                reason=reason, target=target, refusal_class="operational")
+
+        merged = target.run(["merge", "--no-ff", "--no-edit", "-m",
+                             f"Merge origin/{branch} before push (gitRobot)", remote_ref],
+                            timeout=120)
+        if not merged.ok:
+            if target.run(["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]).exit_code == 0:
+                target.run(["merge", "--abort"])
+            raise self._refuse(
+                "push", args,
+                f"merging origin/{branch} ({behind} commit(s)) failed and was aborted: "
+                f"{merged.output.strip()[:400]}",
+                "Resolve it by hand in the nested repo (the remote's commits and yours both "
+                "change the same lines), then push again.",
+                reason=reason, target=target, refusal_class="operational")
+        result = {"behind": behind, "incoming_paths": incoming[:50],
+                  "merge_commit": target.head()}
+        # ⚠ Its OWN row, op `merge`: the merge commit exists whether or not the push that follows
+        # succeeds, so it must be on record as the act it is, not folded into the push's outcome.
+        self.audit.append(
+            actor=self.actor, op="merge",
+            args={"branch": f"origin/{branch}", "repo": args.get("repo"), "before": "push"},
+            decision="allowed",
+            repo=str(getattr(target, "repo", "") or ""), head=target.head(),
+            branch=target.branch(), tree=target.tree_state(), reason=reason,
+            detail=(f"merged {behind} commit(s) from origin/{branch} before pushing; "
+                    f"incoming paths: {incoming[:20]}"))
+        return result
 
     def _remote_has(self, target, branch: str, head: str):
         """Is `origin/<branch>` at `head`? True / False / None when the remote cannot be read.

@@ -77,7 +77,8 @@ def test_the_writer_rejects_an_unclassified_or_misplaced_class(tmp_path, decisio
 # different class is a deliberate, reviewed diff rather than a silent edit; the future metric
 # counts these, so a quiet reclassification would change its numbers without anyone noticing.
 EXPECTED_CLASSES = {
-    "_commit_body:gate": 1, "_merge_body:gate": 1, "_merge_body:operational": 4,
+    "_commit_body:gate": 1, "_integrate_remote:operational": 5,
+    "_merge_body:gate": 1, "_merge_body:operational": 4,
     "_recover_interrupted_merge:operational": 2, "_require_clean:operational": 1,
     "_require_current_freeze:gate": 2, "_require_inventory:gate": 3,
     "_require_inventory:operational": 1, "_target:operational": 1, "_target:policy": 1,

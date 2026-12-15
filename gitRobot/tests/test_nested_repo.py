@@ -99,3 +99,107 @@ def test_an_unknown_repo_mode_is_still_refused(robot, nested_local):
     from core.errors import UsageError
     with pytest.raises(UsageError, match="does not accept repository paths"):
         robot.push("master", reason="r", repo_mode="C:/Workspace/SomethingElse")
+
+
+# -- the remote moves on its own: take its commits in before pushing ---------------------------
+#
+# Added 2026-12-15. A scheduled cloud job commits straight to the nested repo's remote every day,
+# so a backup push from a session was rejected non-fast-forward almost every time, and `merge`
+# (the main repo's gated verb) has no repo_mode to fix it with.
+
+def _remote_commit(nested_local, tmp_path, path, text, name="other"):
+    """Commit `path` to the nested repo's remote from a second clone, as the cloud job does."""
+    bare = tmp_path / "ZeroParadoxLocal.git"
+    other = tmp_path / name
+    if not other.exists():
+        subprocess.run(["git", "clone", "-q", str(bare), str(other)], check=True,
+                       capture_output=True)
+        for k, v in (("user.name", "cloud"), ("user.email", "cloud@example.invalid")):
+            subprocess.run(["git", "config", k, v], cwd=str(other), check=True)
+    (other / path).parent.mkdir(parents=True, exist_ok=True)
+    (other / path).write_text(text, encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=str(other), check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-q", "-m", f"cloud: {path}"], cwd=str(other), check=True,
+                   capture_output=True)
+    subprocess.run(["git", "push", "-q", "origin", "HEAD:master"], cwd=str(other), check=True,
+                   capture_output=True)
+
+
+def _git(cwd, *args):
+    return subprocess.run(["git", *args], cwd=str(cwd), check=True, capture_output=True,
+                          text=True).stdout.strip()
+
+
+def _local_commit(robot, nested_local, tmp_path, path, text):
+    (nested_local / path).write_text(text, encoding="utf-8")
+    robot.stage([path], repo_mode=LOCAL)
+    msg = tmp_path / "m.txt"
+    msg.write_text(f"local: {path}\n", encoding="utf-8")
+    assert robot.commit(str(msg), reason="local work", repo_mode=LOCAL)["ok"]
+
+
+def test_a_remote_that_moved_on_is_merged_in_and_the_push_lands(robot, nested_local, tmp_path):
+    assert robot.push("master", reason="first backup", repo_mode=LOCAL)["ok"]
+    _remote_commit(nested_local, tmp_path, "leads/day1.md", "leads\n")
+    _local_commit(robot, nested_local, tmp_path, "notes.md", "local edit\n")
+    # another session's uncommitted work on a path the remote did NOT touch must survive
+    (nested_local / "wip.md").write_text("someone else's draft\n", encoding="utf-8")
+
+    pushed = robot.push("master", reason="backup after the cloud job ran", repo_mode=LOCAL)
+
+    assert pushed["ok"] and pushed["decision"] == "allowed"
+    assert pushed["integrated"]["behind"] == 1
+    assert pushed["integrated"]["incoming_paths"] == ["leads/day1.md"]
+    assert (nested_local / "leads" / "day1.md").exists()
+    assert (nested_local / "wip.md").read_text(encoding="utf-8") == "someone else's draft\n"
+    bare = tmp_path / "ZeroParadoxLocal.git"
+    assert _git(bare, "rev-parse", "master") == _git(nested_local, "rev-parse", "HEAD")
+
+
+def test_nothing_to_take_in_reports_zero(robot, nested_local, tmp_path):
+    assert robot.push("master", reason="first", repo_mode=LOCAL)["ok"]
+    _local_commit(robot, nested_local, tmp_path, "notes.md", "again\n")
+    pushed = robot.push("master", reason="second", repo_mode=LOCAL)
+    assert pushed["ok"] and pushed["integrated"] == {"behind": 0}
+
+
+def test_incoming_path_with_uncommitted_work_here_is_refused_untouched(robot, nested_local,
+                                                                       tmp_path):
+    assert robot.push("master", reason="first", repo_mode=LOCAL)["ok"]
+    _remote_commit(nested_local, tmp_path, "leads/day1.md", "remote version\n")
+    (nested_local / "leads").mkdir()
+    (nested_local / "leads" / "day1.md").write_text("a session's draft\n", encoding="utf-8")
+    before = _git(nested_local, "rev-parse", "HEAD")
+
+    with pytest.raises(RefusalError, match="uncommitted work here"):
+        robot.push("master", reason="backup", repo_mode=LOCAL)
+
+    assert _git(nested_local, "rev-parse", "HEAD") == before
+    assert (nested_local / "leads" / "day1.md").read_text(encoding="utf-8") == "a session's draft\n"
+
+
+def test_a_conflicting_merge_is_aborted_and_refused(robot, nested_local, tmp_path):
+    assert robot.push("master", reason="first", repo_mode=LOCAL)["ok"]
+    _remote_commit(nested_local, tmp_path, "notes.md", "the remote's notes\n")
+    _local_commit(robot, nested_local, tmp_path, "notes.md", "this machine's notes\n")
+    before = _git(nested_local, "rev-parse", "HEAD")
+
+    with pytest.raises(RefusalError, match="failed and was aborted"):
+        robot.push("master", reason="backup", repo_mode=LOCAL)
+
+    assert _git(nested_local, "rev-parse", "HEAD") == before
+    assert _git(nested_local, "status", "--porcelain") == ""
+    assert subprocess.run(["git", "rev-parse", "--verify", "--quiet", "MERGE_HEAD"],
+                          cwd=str(nested_local)).returncode != 0
+
+
+def test_staged_work_blocks_the_merge_rather_than_riding_in_it(robot, nested_local, tmp_path):
+    assert robot.push("master", reason="first", repo_mode=LOCAL)["ok"]
+    _remote_commit(nested_local, tmp_path, "leads/day1.md", "leads\n")
+    (nested_local / "staged.md").write_text("half done\n", encoding="utf-8")
+    robot.stage(["staged.md"], repo_mode=LOCAL)
+    before = _git(nested_local, "rev-parse", "HEAD")
+    with pytest.raises(RefusalError, match="swept into the merge commit"):
+        robot.push("master", reason="backup", repo_mode=LOCAL)
+    assert _git(nested_local, "rev-parse", "HEAD") == before
+    assert _git(nested_local, "diff", "--cached", "--name-only") == "staged.md"
