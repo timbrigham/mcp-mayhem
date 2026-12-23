@@ -121,6 +121,11 @@ PREFLIGHT_SCOPE = (
     "can_push(rev_range='origin/<branch>..<branch>'), which walks every commit.")
 
 
+# How long the MCP `commit` waits before handing back a run_id instead of a receipt. Under the
+# client's 300 s limit: measured 2026-12-23, three commits outlived it on a busy disk, the caller
+# got a bare timeout, and the commits ran on with no way to ask after them.
+COMMIT_WAIT_SECONDS = 240
+
 _SHARED_STATES: dict = {}
 _SHARED_STATES_LOCK = threading.Lock()
 
@@ -134,7 +139,7 @@ def _shared_state(repo) -> dict:
     with _SHARED_STATES_LOCK:
         return _SHARED_STATES.setdefault(key, {
             "merge_lock": threading.Lock(), "merge_running": [None],
-            "commits_lock": threading.Lock(), "commits_running": {},
+            "commits_lock": threading.Lock(), "commits_running": {}, "commit_errors": {},
             "attest_lock": threading.Lock(), "attestations": {},
         })
 
@@ -898,8 +903,13 @@ class GitRobot:
 
     def commit(self, message_file: str, *, reason: Optional[str] = None,
                worktree: Optional[str] = None,
-               repo_mode: str = "main", run_gate: bool = True) -> dict:
+               repo_mode: str = "main", run_gate: bool = True,
+               wait_seconds: Optional[float] = None) -> dict:
         """Commit the staged index, with the message read from a FILE.
+
+        ``wait_seconds`` bounds how long THIS CALL waits, never the commit: past it the caller
+        gets ``state: running`` and a ``run_id`` for ``commit_status``, and the commit carries on.
+        None (the CLI and library callers) waits for the result.
 
         The message never travels as an argument. A commit message is prose: it
         contains newlines, quotes, backticks and non-ASCII, and every one of those
@@ -1003,21 +1013,76 @@ class GitRobot:
         # while a consumer `hooks.py pre-commit` ran as a gitRobot child. ⚠ NO LOCK, unlike merge:
         # concurrent commits in different worktrees are legitimate and routine. Every row this
         # call writes from here on carries `run_id` EXPLICITLY, so pairing never relies on order.
+        # ⛔ ONE COMMIT PER TREE, since 2026-12-23. "No lock" above is about DIFFERENT trees. In
+        # the same one, a caller whose request timed out retried, and the retry ran a second
+        # pipeline beside the first over the same index. It is refused and given the first run's
+        # id. Checked and claimed under one lock, so two calls cannot both find the tree free.
         args = {"message_file": str(path), "repo": repo_mode, "worktree": worktree}
-        run_id = _refusal_id("commit", f"{path}|{target.head()}|{self.audit.count()}")
-        self.audit.append(
-            actor=self.actor, op="commit", args=args, decision="started",
-            repo=str(getattr(target, "repo", "") or ""), head=target.head(),
-            branch=target.branch(), tree=target.tree_state(), reason=reason, run_id=run_id,
-            detail="commit started; a terminal commit row follows unless the process dies")
+        repo = str(getattr(target, "repo", "") or "")
+        # `repo` is in the id because two worktrees can commit one message file at one HEAD at once
+        run_id = _refusal_id("commit", f"{repo}|{path}|{target.head()}|{self.audit.count()}")
         with self._commits_lock:
-            self._commits_running[run_id] = {"started_at": _now_iso(),
-                                             "repo": str(getattr(target, "repo", "") or "")}
+            busy = next((k for k, v in self._commits_running.items() if v["repo"] == repo), None)
+            if busy is None:
+                self._commits_running[run_id] = {"started_at": _now_iso(), "repo": repo}
+        if busy is not None:
+            raise self._refuse(
+                "commit", args,
+                f"commit run {busy} is still running in this tree ({repo}). Nothing new was "
+                f"started.",
+                f"poll commit_status(run_id='{busy}') until its state is not 'running'. Call "
+                f"commit again only if that run did not commit your work.",
+                reason=reason, target=target, refusal_class="operational")
+
+        def _run() -> dict:
+            try:
+                return self._commit_body(path, target, args, reason, run_id, repo_mode, run_gate)
+            except RefusalError:
+                raise                       # already on the audit, with the gate's output
+            except Exception as exc:
+                # No terminal row exists for this, so commit_status reads `died`; keep the cause
+                # for a caller that is polling and will never see the exception itself.
+                self._shared["commit_errors"][run_id] = f"{type(exc).__name__}: {exc}"
+                raise
+            finally:
+                with self._commits_lock:
+                    self._commits_running.pop(run_id, None)
+
         try:
-            return self._commit_body(path, target, args, reason, run_id, repo_mode, run_gate)
-        finally:
+            self.audit.append(
+                actor=self.actor, op="commit", args=args, decision="started",
+                repo=repo, head=target.head(),
+                branch=target.branch(), tree=target.tree_state(), reason=reason, run_id=run_id,
+                detail="commit started; a terminal commit row follows unless the process dies")
+        except BaseException:
             with self._commits_lock:
                 self._commits_running.pop(run_id, None)
+            raise
+        if wait_seconds is None:
+            return _run()
+
+        box: dict = {}
+
+        def _worker() -> None:
+            try:
+                box["out"] = _run()
+            except BaseException as exc:                                    # noqa: BLE001
+                box["exc"] = exc            # re-raised below if the caller is still here
+
+        thread = threading.Thread(target=callctx.run_in_thread_context(_worker),
+                                  name=f"commit-{run_id}", daemon=True)
+        thread.start()
+        thread.join(wait_seconds)
+        if "exc" in box:
+            raise box["exc"]
+        if "out" in box:
+            return box["out"]
+        return {"op": "commit", "decision": "started", "state": "running", "run_id": run_id,
+                "repo": repo,
+                "note": (f"NOT COMMITTED YET. The commit is still running after "
+                         f"{wait_seconds:g}s and carries on without this call. Poll "
+                         f"commit_status(run_id='{run_id}') for the result. Do not call commit "
+                         f"again: it is refused while this run is live.")}
 
     def _commit_body(self, path: Path, target, args: dict, reason, run_id: str,
                      repo_mode: str, run_gate: bool) -> dict:
@@ -1153,8 +1218,11 @@ class GitRobot:
                                     "exact staged tree, with tools/verify byte-identical on disk. "
                                     "Single-use. NOT a verdict, NOT a ledger record.")}
 
-    def commit_status(self) -> dict:
-        """running / concluded / died / none — the commit half of `in_flight`.
+    def commit_status(self, run_id: Optional[str] = None) -> dict:
+        """running / concluded / died / none — one run by id, or the commit half of `in_flight`.
+
+        With `run_id` the answer is about that run only. `concluded` is NOT success: read
+        `decision` (allowed / refused / failed); `output` is the transcript that explains it.
 
         ⚠ Commits may run CONCURRENTLY, so `running` reports the OLDEST live one (the one a
         `stuck` cap applies to) plus `running_count` and every run. `died` = the latest commit
@@ -1162,12 +1230,21 @@ class GitRobot:
         call raised mid-commit."""
         with self._commits_lock:
             live = dict(self._commits_running)
-        if live:
+        if run_id is not None and run_id in live:
+            return {"state": "running", "run_id": run_id, **live[run_id]}
+        if live and run_id is None:
             oldest = min(live.items(), key=lambda kv: kv[1]["started_at"])
             return {"state": "running", "run_id": oldest[0],
                     "started_at": oldest[1]["started_at"], "running_count": len(live),
                     "runs": [{"run_id": k, **v} for k, v in sorted(live.items())]}
-        started = self.audit.last_where(op="commit", decision="started")
+        if run_id is not None:
+            started = next(iter(self.audit.rows(
+                {"op": "commit", "decision": "started", "run_id": run_id}, limit=1)), None)
+            if started is None:
+                raise UsageError(f"no commit run {run_id!r} is on record. Pass the run_id that "
+                                 f"commit returned, or omit it for the latest commit.")
+        else:
+            started = self.audit.last_where(op="commit", decision="started")
         if started is None:
             last = self.audit.last_where(op="commit")
             return {"state": "concluded" if last else "none",
@@ -1176,9 +1253,19 @@ class GitRobot:
         done = next((r for r in self.audit.rows({"op": "commit", "run_id": rid}, reverse=True)
                      if r.get("decision") != "started"), None)
         if done:
+            gates = done.get("gates") or []
+            output = done.get("detail")
+            if done.get("decision") == "refused" and gates:
+                output = "\n".join(str(t) for g in gates
+                                   for t in (g.get("note"), g.get("output")) if t) or output
             return {"state": "concluded", "run_id": rid, "decision": done.get("decision"),
-                    "ts": done.get("ts")}
+                    "ts": done.get("ts"), "started_at": started.get("ts"),
+                    "repo": done.get("repo"), "head": done.get("head"),
+                    "branch": done.get("branch"), "output": output,
+                    "gates": [{k: v for k, v in g.items() if k != "output"} for g in gates]}
+        error = self._shared["commit_errors"].get(rid)
         return {"state": "died", "run_id": rid, "started_at": started.get("ts"),
+                **({"error": error} if error else {}),
                 "repo": started.get("repo"),
                 "note": "a commit started and never wrote a terminal row — the server died or the "
                         "call raised mid-commit. Check that tree's HEAD and index before retrying: "

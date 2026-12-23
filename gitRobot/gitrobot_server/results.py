@@ -248,6 +248,24 @@ class PushStatusResult(Result, total=False):
     output: str | None
 
 
+class CommitStatusResult(Result, total=False):
+    """commit_status(). `concluded` means finished, not committed: `decision` says which."""
+    state: str                      # running | concluded | died | none
+    run_id: str
+    decision: str | None            # concluded only: allowed | refused | failed
+    started_at: str
+    ts: str | None                  # when it CONCLUDED
+    repo: str | None                # the tree it ran in, main checkout or worktree
+    head: str | None                # that tree's HEAD when it concluded: the new commit if allowed
+    branch: str | None
+    output: str | None
+    gates: list[dict[str, Any]]
+    running_count: int              # no run_id given: every live commit, oldest reported first
+    runs: list[dict[str, Any]]
+    error: str                      # died: the exception, when this process still knows it
+    note: str
+
+
 class AttestResult(Result, total=False):
     """attest() — read off `GitRobot.attest`'s single return (2026-10-03). `why` is None on a yes."""
     op: str

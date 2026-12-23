@@ -83,7 +83,7 @@ EXPECTED_CLASSES = {
     "_require_current_freeze:gate": 2, "_require_inventory:gate": 3,
     "_require_inventory:operational": 1, "_target:operational": 1, "_target:policy": 1,
     "attest:gate": 1, "branch_delete:operational": 1, "branch_delete:policy": 1,
-    "commit:gate": 1, "commit:operational": 1, "guard_tier1:policy": 1,
+    "commit:gate": 1, "commit:operational": 2, "guard_tier1:policy": 1,
     "merge:operational": 1, "preflight:operational": 2, "pull_request:operational": 1,
     "pull_request:policy": 2, "push:operational": 3, "push:policy": 2,
     "read:allowlist": 1, "read:policy": 1, "remove_files:policy": 2,

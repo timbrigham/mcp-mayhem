@@ -48,8 +48,8 @@ It serves streamable HTTP on `127.0.0.1:8010` by default. See
 The command line covers `read`, `status`, `stage`, `commit`, `preflight`, `push`, `fetch`,
 `switch`, `merge`, `branch-delete`, `tag-create`, `remove-files`, `worktree`,
 `explain`, `history` and the `audit-db-*` commands. These are MCP only: `unstage`,
-`pull_request`, `ledger_subjects`, `attest`, `admission`, `requirements`, `preflight_status`,
-`push_status` and `vocabulary`. Exit codes: 0 success, 1 refusal or gate or git failure,
+`pull_request`, `ledger_subjects`, `attest`, `admission`, `requirements`, `commit_status`,
+`preflight_status`, `push_status` and `vocabulary`. Exit codes: 0 success, 1 refusal or gate or git failure,
 2 usage error.
 
 ## Where it sits: one layer of three
@@ -111,7 +111,8 @@ the long form.
 |---|---|
 | `stage` | named paths only. `-A`, `.` and `-u` are refused on the main repository, because other agents may be writing to the same checkout and a bulk add stages their files too. |
 | `unstage` | named paths only; removes index entries and never touches the working tree |
-| `commit` | the project's `pre-commit` pipeline runs first, so a failing gate costs a report rather than a half-made commit; the installed hook runs again during the commit. The message is read from a file, never from an argument. `worktree=<path>` commits from a registered worktree, and the gate runs in that tree. |
+| `commit` | the project's `pre-commit` pipeline runs first, so a failing gate costs a report rather than a half-made commit; the installed hook runs again during the commit. The message is read from a file, never from an argument. `worktree=<path>` commits from a registered worktree, and the gate runs in that tree. A commit still running after 240 s returns a `run_id` and carries on; a second commit in the same tree is refused until it ends. |
+| `commit_status` | `running`, `concluded`, `died` or `none` for one commit by `run_id`, or for the latest. `concluded` carries the decision and the gate's output. |
 | `preflight` | starts the full `pre-push` pipeline without pushing and returns at once; the result is bound to the HEAD it ran against |
 | `preflight_status` | `running`, `passed`, `failed`, `died` or `none` for the current HEAD |
 | `push` | requires a stated reason. On the main repository it also requires verdictLedger to report the commit range being pushed as satisfying the admission set (below). A passing `preflight` is not required and is not consulted. Runs in the background; `push_status` reports the outcome. |

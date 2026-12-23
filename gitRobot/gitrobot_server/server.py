@@ -47,13 +47,13 @@ from mcpcommon.calllog import serve as _serve_with_call_log  # noqa: E402
 from mcpcommon.iserror import install as _install_is_error, install_resource_classification  # noqa: E402
 
 from gitrobot_server.results import (  # noqa: E402
-    ExplainResult, HistoryResult, PreflightStatusResult, PushStatusResult,
+    CommitStatusResult, ExplainResult, HistoryResult, PreflightStatusResult, PushStatusResult,
     AdmissionResult, AttestResult, ReadResult, ReceiptResult, RequirementsResult, StatusResult,
     VocabularyResult)
 
 from core import callctx
 from core import calls
-from core.engine import GitRobot
+from core.engine import COMMIT_WAIT_SECONDS, GitRobot
 from core.errors import GitRobotError, RefusalError, UsageError
 
 REPO = os.environ.get("GITROBOT_REPO", r"C:\Workspace\ZeroParadox")
@@ -332,6 +332,14 @@ async def commit(message_file: str, reason: Optional[str] = None,
            repo_mode: str = "main", worktree: Optional[str] = None) -> ReceiptResult:
     """Commit the staged index. The message is read from a FILE, never passed as an argument.
 
+    ⚠ CHECK `state` BEFORE CALLING IT DONE. This waits up to 240 s. A commit still running then
+    returns ok:true with state='running', decision='started' and a `run_id`: NOTHING IS COMMITTED
+    YET. Poll commit_status(run_id=...). A finished commit has decision='allowed' and no `state`.
+
+    If the call timed out or the connection dropped, the commit is probably still running: ask
+    commit_status() before retrying. A second commit in the same tree is refused while one runs,
+    and the refusal names the live run_id. Different worktrees still commit concurrently.
+
     Prose contains newlines, quotes and non-ASCII; every one of those is a quoting hazard on
     the way to a subprocess, and a file has no such edge. Write the message with the Write
     tool, then pass its path.
@@ -351,7 +359,23 @@ async def commit(message_file: str, reason: Optional[str] = None,
     fails is refused even if the main checkout would pass — verifying one tree while committing
     another is exactly the mistake this project keeps finding."""
     return await _guard("commit", message_file, reason=reason, repo_mode=repo_mode,
-                        worktree=worktree)
+                        worktree=worktree, wait_seconds=COMMIT_WAIT_SECONDS)
+
+
+@mcp.tool(title='Commit state',
+          annotations=ToolAnnotations(title='Commit state', readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False))
+async def commit_status(run_id: Optional[str] = None) -> CommitStatusResult:
+    """Where a commit got to: running / concluded / died / none.
+
+    Pass the `run_id` that commit returned, or that a refused second commit named. Without it you
+    get the oldest running commit, or the latest one if none is running, which in a shared
+    checkout may be somebody else's: check `repo`.
+
+    ⚠ `concluded` MEANS FINISHED, NOT COMMITTED. Read `decision`: 'allowed' committed, and `head`
+    is the new commit; 'refused' is the gate, with its findings in `output`; 'failed' is git.
+    'died' means no result was recorded, usually a server restart. The commit may still have
+    landed, so check that tree's HEAD before retrying."""
+    return await _guard("commit_status", run_id)
 
 
 @mcp.tool(title='Run the push preflight',

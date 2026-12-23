@@ -34,7 +34,8 @@ server.
 | `requirements(action?)` | — | the admission set plus preconditions, order of operations and why each excluded type is excluded |
 | `stage(paths[], repo_mode?, worktree?)` | 2 | named paths only (`-A` refused on the main repo) |
 | `unstage(paths[], reason?, repo_mode?, worktree?)` | 2 | removes named paths from the index; the working tree is untouched |
-| `commit(message_file, reason?, repo_mode?, worktree?)` | 2 | `pre-commit` pipeline, then commit; message from a file |
+| `commit(message_file, reason?, repo_mode?, worktree?)` | 2 | `pre-commit` pipeline, then commit; message from a file. Still running after 240 s: returns `state: running` and a `run_id` |
+| `commit_status(run_id?)` | 2 | `running`, `concluded` (read `decision`), `died` or `none` for one commit, or the latest |
 | `preflight(reason?)` | 2 | starts the `pre-push` pipeline without pushing; returns at once |
 | `preflight_status()` | 2 | `running`, `passed`, `failed`, `died` or `none` for the current HEAD |
 | `push(branch, reason, repo_mode?)` | 2 | on the main repo, refused unless verdictLedger reports the range satisfies the admission set. Returns a `run_id` at once. |
