@@ -27,6 +27,8 @@ import os
 import subprocess
 from typing import Optional
 
+from core.sqlstore import FrozenList
+
 
 @functools.lru_cache(maxsize=1_000_000)
 def _fnmatch_memo(path: str, glob: str) -> bool:
@@ -48,6 +50,57 @@ def _subject_index(records) -> tuple:
         if idx is not None:
             return idx
     return _subject_index_fold(None, records)
+
+
+def _scope_audit(records, rules) -> dict:
+    """{rule: ({path: records naming it out of scope}, records affected, first such record id)}.
+
+    ⭐ MEASURED 2026-12-23, AND IT WAS THE WHOLE COST OF AN APPEND. On 38,333 records the write
+    took 0.02 s and the `still_stale` receipt after it 15-23 s, nearly all of it this audit: 8.6M
+    membership tests over every subject of every record, repeated on every append, `inventory`
+    and `progress`, for a field that is reported and never blocks. The 2026-10-04 memo made each
+    test cheap; this stops repeating them. A store snapshot now carries the result and folds in
+    only new records, exactly as `_subject_index` does."""
+    cache, state = getattr(records, "_cache", None), getattr(records, "_state", None)
+    if cache is not None and state is not None and len(records) == len(state.records):
+        return cache.scope_audit(state, rules)
+    return _scope_audit_fold({}, records, rules)
+
+
+def _scope_audit_fold(base: dict, records, rules) -> dict:
+    """`base` extended with `records`, which must follow it in stream order. Never mutates `base`."""
+    by_step: dict = {}
+    out = {}
+    for rule in rules:
+        outside, affected, first = base.get(rule, ({}, 0, None))
+        out[rule] = [dict(outside), affected, first]
+        by_step.setdefault(rule[0], []).append((rule, {}))
+    for rec in records:
+        for rule, seen in by_step.get(rec.get("step"), ()):
+            subjects = rec.get("subjects") or []
+            # The SQLite store shares ONE immutable list between records with equal subjects, so
+            # its id names its content for as long as `records` holds it. A plain list is not
+            # shared, and is simply computed.
+            bad = seen.get(id(subjects))
+            if bad is None:
+                _step, globs, drop, switches = rule
+                bad = sorted({
+                    s.get("path") for s in subjects
+                    if s.get("path")
+                    and s["path"] not in switches
+                    and (not any(_fnmatch_memo(s["path"], g) for g in globs)
+                         or any(_fnmatch_memo(s["path"], g) for g in drop))
+                })
+                if isinstance(subjects, FrozenList):
+                    seen[id(subjects)] = bad
+            if bad:
+                acc = out[rule]
+                if not acc[1]:
+                    acc[2] = rec.get("id")
+                acc[1] += 1
+                for p in bad:
+                    acc[0][p] = acc[0].get(p, 0) + 1
+    return {rule: tuple(acc) for rule, acc in out.items()}
 
 
 def _subject_index_fold(base, records) -> tuple:
@@ -1385,13 +1438,12 @@ def build(*, config, records, action: str, files: dict,
     # cache returning a true value computed against the wrong object, which is the defect
     # class this module exists to remove.
     #
-    # The loop body is unchanged. On a hit the iterable is empty and the loop simply does
-    # not run, rather than the body being re-indented under a conditional. This is
-    # deliberate, so that a before/after comparison of this function's output is a real
-    # check and not a reading of two differently shaped blocks.
+    # On a hit the iterable is empty and the loops simply do not run. The records themselves
+    # are walked by `_scope_audit`, which a store snapshot answers incrementally.
     _audit_key = (action, tuple(sorted(admission or ())))
     _cached_audit = None if scope_audit is None else scope_audit.get(_audit_key)
     subjects_outside_scope = []
+    _rules = {}
     for _step, _spec in (() if _cached_audit is not None else sorted(reqs.items())):
         _when = _spec.get("when")
         _globs = _spec.get("scope") or ([_when] if _when else [])
@@ -1399,22 +1451,12 @@ def build(*, config, records, action: str, files: dict,
             continue          # no declared scope; see trap (2)
         _drop = _spec.get("scope_exclude") or []
         # trap (4): V15 mandates these as subjects; they are not an over-claim.
-        _switches = set(_spec.get("switches") or ())
-        _outside, _record_ids = {}, []
-        for _rec in records:
-            if _rec.get("step") != _step:
-                continue
-            _bad = sorted({
-                _sub.get("path") for _sub in (_rec.get("subjects") or [])
-                if _sub.get("path")
-                and _sub["path"] not in _switches
-                and (not any(_fnmatch_memo(_sub["path"], _g) for _g in _globs)
-                     or any(_fnmatch_memo(_sub["path"], _g) for _g in _drop))
-            })
-            if _bad:
-                _record_ids.append(_rec.get("id"))
-                for _p in _bad:
-                    _outside[_p] = _outside.get(_p, 0) + 1
+        _switches = frozenset(_spec.get("switches") or ())
+        _rules[(_step, tuple(_globs), tuple(_drop), _switches)] = _globs
+    _audit = _scope_audit(records, list(_rules)) if _rules else {}
+    for _rule, _globs in _rules.items():
+        _step = _rule[0]
+        _outside, _affected, _first = _audit[_rule]
         if not _outside:
             continue
         # Aggregated by step, not by record, so the field is bounded by the registry
@@ -1427,8 +1469,8 @@ def build(*, config, records, action: str, files: dict,
             "paths": _paths[:10],
             "paths_total": len(_paths),
             "paths_omitted": max(0, len(_paths) - 10),
-            "records_affected": len(_record_ids),
-            "example_record": _record_ids[0] if _record_ids else None,
+            "records_affected": _affected,
+            "example_record": _first,
             "declared_scope": list(_globs),
             "admitted": admission is not None and _step in set(admission),
             "consequence": ("this step recorded a verdict over a path outside its declared "

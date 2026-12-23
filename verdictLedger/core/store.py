@@ -94,7 +94,7 @@ def _stat_sig(path: Path):
 class _State:
     """One immutable-by-convention snapshot of everything a full pass derives."""
     __slots__ = ("records", "ids", "by_id", "tips", "config_shas", "steps_timing",
-                 "genesis", "subject", "subject_n")
+                 "genesis", "subject", "subject_n", "scope_audit")
 
     def __init__(self):
         self.records: list = []
@@ -111,6 +111,9 @@ class _State:
         # is self-consistent by construction (and the fold is idempotent besides).
         self.subject = None
         self.subject_n = 0
+        # inventory's scope audit: {rule: (records covered, partial result)}. The count sits in
+        # each entry for the reason above. Replaced, never mutated: snapshots share it.
+        self.scope_audit: dict = {}
 
 
 class _StreamCache:
@@ -118,6 +121,9 @@ class _StreamCache:
         self.path = path
         self.writer_lock = threading.Lock()      # THE writer lock — see the banner above
         self._refresh_lock = threading.Lock()
+        # Its own lock: the first audit after a restart takes seconds and must not hold up reads
+        # or appends, which need `_refresh_lock`. Nothing takes the two together.
+        self._audit_lock = threading.Lock()
         self._sig = None                         # (size, mtime_ns) the state reflects
         self._offset = 0                         # bytes consumed
         self._lines = 0                          # physical lines consumed, for error messages
@@ -262,6 +268,7 @@ class _StreamCache:
         s.steps_timing = set(prev.steps_timing)
         s.genesis = prev.genesis
         s.subject, s.subject_n = prev.subject, prev.subject_n   # extended lazily
+        s.scope_audit = prev.scope_audit                        # extended lazily
         copied = set()
         for r in new:
             rid = r.get("id")
@@ -296,6 +303,30 @@ class _StreamCache:
             idx = _inv._subject_index_fold(base, state.records[done:])
             state.subject, state.subject_n = idx, len(state.records)
             return idx
+
+    def scope_audit(self, state: _State, rules) -> dict:
+        """inventory._scope_audit over `state.records`, folded incrementally and shared.
+
+        Keyed on the RULE (step, globs, excludes, switches), so an edit to the registry is a new
+        key and never served an answer computed under the old one."""
+        from core import inventory as _inv
+        with self._audit_lock:
+            n = len(state.records)
+            have = state.scope_audit
+            behind: dict = {}
+            for rule in rules:
+                done = have[rule][0] if rule in have else 0
+                if rule not in have or done < n:
+                    behind.setdefault(done, []).append(rule)
+            if behind:
+                # superseded rules are dropped once they outnumber anything a registry holds
+                have = dict(have) if len(have) < 1000 else {r: have[r] for r in rules if r in have}
+                for done, group in behind.items():
+                    base = {r: have[r][1] for r in group if r in have}
+                    for r, res in _inv._scope_audit_fold(base, state.records[done:], group).items():
+                        have[r] = (n, res)
+                state.scope_audit = have
+            return {r: have[r][1] for r in rules}
 
 
 class _Records(list):
