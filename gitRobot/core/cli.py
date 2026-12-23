@@ -156,10 +156,6 @@ def cmd_merge(args) -> int:
     _emit(_robot(args).merge(args.branch, reason=args.reason)); return 0
 
 
-def cmd_rebase(args) -> int:
-    _emit(_robot(args).rebase(args.onto, reason=args.reason)); return 0
-
-
 def cmd_branch_delete(args) -> int:
     _emit(_robot(args).branch_delete(args.name, reason=args.reason)); return 0
 
@@ -244,11 +240,6 @@ def build_parser() -> argparse.ArgumentParser:
     mg.add_argument("branch")
     mg.add_argument("--reason", required=True)
     mg.set_defaults(func=cmd_merge)
-
-    rb = sub.add_parser("rebase", help="rebase HEAD (refused if dirty or already pushed)")
-    rb.add_argument("onto")
-    rb.add_argument("--reason", required=True)
-    rb.set_defaults(func=cmd_rebase)
 
     bd = sub.add_parser("branch-delete", help="safe branch delete (never -D)")
     bd.add_argument("name")

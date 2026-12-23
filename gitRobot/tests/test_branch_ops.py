@@ -1,6 +1,6 @@
 """The two Tier 2 rows that were specified but unbuilt, plus the fetch/pull gap.
 
-  * `checkout` / `switch` / `merge` / `rebase` — "refuses if the tree is dirty"
+  * `checkout` / `switch` / `merge` — "refuses if the tree is dirty"
   * `branch -d/-D` / `tag` / `rm` — "mediated and audited"
 
 Two deliberate divergences from the spec, both asserted here so they are decisions
@@ -45,16 +45,13 @@ def _branch(repo, name, *, commit=True):
 # ⛔ `merge` LEFT THIS SET 2026-09-10 AND IT IS A GROUPING CORRECTION, NOT A RELAXATION.
 # The guard's own rationale is "carried across a branch change, so it ends up committed on a
 # branch it was never written for" -- but a merge brings another branch INTO HEAD and leaves you
-# where you were. switch and rebase still move you, and both keep the refusal.
+# where you were. switch still moves you, and it keeps the refusal.
 # ⭐ Tim, 2026-09-10: "maybe documentation when files are carried forward at most .. but
 # blocking them... that's bad design."
-@pytest.mark.parametrize("call", ["switch", "rebase"])
-def test_branch_movement_refused_while_dirty(robot, repo, dirty, call):
+def test_branch_movement_refused_while_dirty(robot, repo, dirty):
     _branch(repo, "feature")
-    kwargs = {"reason": "r"} if call in ("merge", "rebase") else {}
-    target = "feature" if call != "rebase" else "feature"
     with pytest.raises(RefusalError, match="tree is dirty") as exc:
-        getattr(robot, call)(target, **kwargs)
+        robot.switch("feature")
     # the escape is an action, not a flag
     assert "worktree" in exc.value.alternative and "commit" in exc.value.alternative
     assert "no acknowledgement flag" in exc.value.alternative
@@ -89,45 +86,11 @@ def test_merge_requires_a_reason(robot, repo):
 
 
 @pytest.mark.parametrize("call,args", [
-    ("switch", ("--orphan",)), ("merge", ("-X",)), ("rebase", ("--onto",))])
+    ("switch", ("--orphan",)), ("merge", ("-X",))])
 def test_branch_names_that_are_flags_are_rejected(robot, call, args):
-    kwargs = {"reason": "r"} if call in ("merge", "rebase") else {}
+    kwargs = {"reason": "r"} if call == "merge" else {}
     with pytest.raises(UsageError):
         getattr(robot, call)(args[0], **kwargs)
-
-
-# -- rebase: the published-history guard --------------------------------------
-
-def test_rebase_refuses_to_rewrite_pushed_commits(robot, repo):
-    """The guard that matters: rewriting history other checkouts already have
-    breaks them, and the damage only surfaces when someone else pulls."""
-    _git(repo, "switch", "-c", "base")
-    (repo / "b.txt").write_text("b", encoding="utf-8")
-    _git(repo, "add", "b.txt")
-    _git(repo, "commit", "-q", "-m", "base work")
-    _git(repo, "switch", "illustrated")
-    # a commit that IS already on the remote
-    (repo / "published.txt").write_text("p", encoding="utf-8")
-    _git(repo, "add", "published.txt")
-    _git(repo, "commit", "-q", "-m", "published")
-    _git(repo, "push", "-q", "origin", "illustrated")
-
-    with pytest.raises(RefusalError, match="already on the remote") as exc:
-        robot.rebase("base", reason="tidying")
-    assert "merge" in exc.value.alternative
-
-
-def test_rebase_allows_rewriting_only_unpushed_commits(robot, repo):
-    _git(repo, "switch", "-c", "base")
-    (repo / "b.txt").write_text("b", encoding="utf-8")
-    _git(repo, "add", "b.txt")
-    _git(repo, "commit", "-q", "-m", "base work")
-    _git(repo, "switch", "illustrated")
-    (repo / "local.txt").write_text("l", encoding="utf-8")
-    _git(repo, "add", "local.txt")
-    _git(repo, "commit", "-q", "-m", "local only")
-
-    assert robot.rebase("base", reason="tidying local work")["decision"] == "allowed"
 
 
 # -- branch deletion: safe only -----------------------------------------------

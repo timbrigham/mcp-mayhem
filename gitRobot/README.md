@@ -46,8 +46,8 @@ It serves streamable HTTP on `127.0.0.1:8010` by default. See
 [`gitrobot_server/README.md`](gitrobot_server/README.md) for the tool list and registration.
 
 The command line covers `read`, `status`, `stage`, `commit`, `preflight`, `push`, `fetch`,
-`switch`, `merge`, `rebase`, `branch-delete`, `tag-create`, `remove-files`, `worktree`,
-`explain`, `history` and the `audit-db-*` commands. These are MCP only: `unstage`, `squash`,
+`switch`, `merge`, `branch-delete`, `tag-create`, `remove-files`, `worktree`,
+`explain`, `history` and the `audit-db-*` commands. These are MCP only: `unstage`,
 `pull_request`, `ledger_subjects`, `attest`, `admission`, `requirements`, `preflight_status`,
 `push_status` and `vocabulary`. Exit codes: 0 success, 1 refusal or gate or git failure,
 2 usage error.
@@ -117,8 +117,6 @@ the long form.
 | `push` | requires a stated reason. On the main repository it also requires verdictLedger to report the commit range being pushed as satisfying the admission set (below). A passing `preflight` is not required and is not consulted. Runs in the background; `push_status` reports the outcome. |
 | `switch` | refused while the tree is dirty |
 | `merge` | `--no-ff`, reason required, gated like a commit. A dirty tree does not block it: uncommitted work on paths the merge does not touch is carried forward and listed in the receipt. |
-| `rebase` | refused while dirty, and refused if it would rewrite commits already on the remote |
-| `squash` | replaces `onto..HEAD` with one commit carrying HEAD's existing tree. For remediation, not a routine step. Refused while dirty, on a detached HEAD, on an empty range, or if any commit in the range is already on the remote. |
 | `branch_delete` | safe delete only; an unmerged branch is refused, never force-deleted |
 | `tag_create` | annotated tags only. There is no tag deletion. |
 | `remove_files` | `git rm` on named paths; a path with uncommitted changes is refused unless `cached` |

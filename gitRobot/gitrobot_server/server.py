@@ -63,8 +63,10 @@ ACTOR = os.environ.get("GITROBOT_ACTOR", "mcp")
 mcp = FastMCP(
     "gitRobot",
     instructions="""Mediated git for one fixed repository. Its value is what it REFUSES:
-history-rewriting and working-tree-destroying operations are not exposed, because an agent
-that can reset --hard can destroy uncommitted work and then correctly report the tree clean.
+working-tree-destroying operations are not exposed, because an agent that can reset --hard can
+destroy uncommitted work and then correctly report the tree clean. Nothing here
+rewrites history either: there is no squash, no rebase and no force-push. To take in another
+branch, use merge. If a commit must be rewritten, stop and ask your user.
 
 START HERE: admission(action='push') - ~665 bytes, and it is what verdictLedger's progress(),
 coverage_gap() and can_push() refuse without. Then requirements(action='push') ONCE if you
@@ -586,108 +588,12 @@ async def merge(branch: str, reason: str) -> ReceiptResult:
     stands: this cannot be aimed at content that would be lost, which is what separates it from
     an `allow_dirty` flag under a longer name.
 
-    ⚠ `switch`, `rebase` and `squash` still refuse a dirty tree. They move you to another
-    branch or rewrite history under your working tree; a merge leaves you where you were.
+    ⚠ `switch` still refuses a dirty tree. It moves you to another branch; a merge leaves you
+    where you were.
 
     No squash, no strategy overrides, no --no-verify: a merge needing those is a decision,
     not a mechanical step."""
     return await _guard("merge", branch, reason=reason)
-
-
-@mcp.tool(title='Rebase — REWRITES HISTORY',
-          annotations=ToolAnnotations(title='Rebase — REWRITES HISTORY', readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False))
-async def rebase(onto: str, reason: str) -> ReceiptResult:
-    """Rebase HEAD onto a ref. REFUSED while dirty, and refused if it would rewrite commits
-    that are ALREADY on the remote.
-
-    That second guard is the important one: rewriting published history breaks every
-    checkout that already has it, and the damage only surfaces when someone else pulls.
-    gitRobot cannot make that safe, so it declines to be what made it easy — use merge."""
-    return await _guard("rebase", onto, reason=reason)
-
-
-@mcp.tool(title='Squash — REWRITES HISTORY',
-          annotations=ToolAnnotations(title='Squash — REWRITES HISTORY', readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False))
-async def squash(onto: str, message_file: str, reason: str) -> ReceiptResult:
-    """Replace onto..HEAD with ONE commit carrying HEAD's EXISTING tree.
-
-    ⛔ REMEDIATION ONLY — NOT A STANDARD STEP BEFORE A PUSH, and that holds regardless of
-    anything below. Squashing routinely would rewrite history on every push to satisfy a rule
-    that exists BECAUSE intermediate commits are fetchable, bisectable and citable forever —
-    destroying the thing the gate protects — and it pushes you toward one fat commit per push,
-    which is worse for review.
-
-    ⚠⚠ THE NUMBERS HERE HAVE BEEN WRONG TWICE, SO THEY ARE STATED CAREFULLY. Measured
-    2026-08-30 AFTER the six mechanical checkers moved into the pre-commit HOOK (`1da78b9`):
-
-        pre-fix commits   11/17   stale on check_figures/invariants/moved/negatives/paths/decls
-        post-fix commits  17/17   COMPLETE — the full commit admission set
-        the tip           17/19   the two REVIEWS, which are never earned at commit time
-
-    ⭐ SO AN INTERMEDIATE COMMIT NOW CARRIES ITS OWN FULL MECHANICAL SET AND HAS STOPPED BEING
-    UNSATISFIABLE BY CONSTRUCTION. That is the honest claim. It is NOT "19/19": the two reviews
-    are review-family by nature and correctly never recorded at commit time. Earlier versions of
-    this docstring said 19/19 (generalising from `62b5b619`, a post-squash SINGLE commit that had
-    received a full gate run at preflight — true of it, not of commits) and then 11/19 (true only
-    before the fix). Both were corrected by ZeroParadox measuring its own tree.
-
-    ⚠ NOTE the hook, not `batch.py precommit`: that entry point is MANUAL, and wiring recording
-    there is how records end up keyed to a tree no commit ever had.
-
-    ⚠ COMMITS MADE BEFORE THAT FIX DO NOT HEAL THEMSELVES — re-running records against CURRENT
-    content, not against their trees. Two honest routes, and **prefer the first: it VERIFIES
-    those commits instead of erasing them.**
-
-    ROUTE 1 — RECORD AT EACH OLD BASIS. Run 2026-08-30 on four commits, all reaching 17/17:
-    worktree(action='add', ref=<sha>), run the six there with ZPLEDGER_BASIS=INDEX and a
-    per-commit ZPLEDGER_RUN, then tear down. In a clean detached worktree the index IS that
-    commit's tree, so the records key to it — verified landing at four DISTINCT bases.
-      ⚠ A FRESH WORKTREE HAS NO `.lake`, so check_paths WITHHOLDS (exit 3, "it skipped a class")
-        rather than recording a partial PASS. Correct behaviour, and it leaves the commit at
-        16/17 still blocking while five green lines suggest success. Bridge it with a directory
-        JUNCTION from the worktree's `.lake` to the main checkout's.
-      ⛔⛔ REMOVE THE JUNCTION BEFORE THE WORKTREE, NON-RECURSIVELY. **`git worktree remove`
-        FOLLOWS JUNCTIONS AND DELETES WHAT THEY POINT AT, RETURNING 0** — measured 2026-08-30,
-        target destroyed while git reported success. If it targets the pinned Mathlib, removing
-        the worktree destroys the dependency. `worktree(action='remove')` now REFUSES when it
-        finds a reparse point inside and names it, so the hazard is guarded rather than only
-        documented — but clear the link yourself first: PowerShell
-        `[System.IO.Directory]::Delete($p, $false)`, then verify the target still exists.
-        ⚠ An earlier version of this note said `shutil.rmtree` made it safe. That is TRUE and
-        IRRELEVANT: rmtree is the ORPHAN path; a registered worktree is removed by git. The
-        safety argument was about a different code path than the one that runs — and
-        `os.path.islink()` returns FALSE for a junction, so the obvious guard never fires.
-      ⚠ CHECK THE RECORD LINE, NOT THE EXIT CODE. Exit 0 is not proof anything was recorded —
-        this procedure demonstrated that on its own first attempt.
-
-    ROUTE 2 — SQUASH. Genuinely the backlog case this tool is for, but it erases rather than
-    answers, and it destroys any already-complete commits in the range along with the rest.
-
-    THE MESSAGE IS READ FROM A FILE, never passed as an argument — same as commit.
-    A squash message summarises N commits, so it is longer and likelier to carry prose,
-    quotes and non-ASCII than an ordinary one; argv breaks on length, quoting and
-    encoding. Write it to a file and pass the path.
-
-    WHY IT EXISTS: can_push walks EVERY commit in the range, not the tip. Intermediate
-    commits from a long remediation typically recorded nothing, so a push of 31 commits
-    is refused 31/31 even when the tip is fully green. Measured: squashing turned
-    `short 31/31` into `short 1/1`. It RELAXES NO GATE — it makes the published history
-    equal to the tree that actually passed, so nothing rides along unexamined.
-
-    VERDICTS SURVIVE IT. Coverage is content-keyed on (step, path, blob), and this
-    reuses HEAD's tree OBJECT by id rather than rebuilding it, so an identical tree
-    inherits every recorded verdict. Measured against a probe commit of this exact
-    shape: inventory was byte-identical to HEAD's. You do NOT re-run the sweep.
-
-    Built on commit-tree, not `reset --soft` + commit: nothing reads or writes the
-    index or the working tree. REFUSED while dirty, on a detached HEAD, on an empty
-    range, and — the one that matters — if any commit in the range is already on the
-    remote. Confirm that yourself first with
-    read(op='branch', args=['-r','--contains','<oldest sha>']); empty means unpublished.
-
-    The receipt names old_tip. The replaced commits become unreferenced, not deleted —
-    that sha is how you get them back before gc."""
-    return await _guard("squash", onto, message_file, reason=reason)
 
 
 @mcp.tool(title='Delete a branch',

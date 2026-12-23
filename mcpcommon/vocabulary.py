@@ -470,7 +470,7 @@ TREE_OBJECTS = {
         "examine this one or it is blind where its subject lives. ⛔ IT IS NOT WHAT A COMMIT "
         "CARRIES. A finding here can be entirely real and still concern bytes that are in no "
         "commit and no push. Fleet operations that key to it: gitRobot's dirty-tree guard for "
-        "switch/rebase/squash, and `carried_forward` on a merge receipt - which REPORTS and "
+        "switch, and `carried_forward` on a merge receipt - which REPORTS and "
         "does not block."),
     "index": (
         "WHAT A COMMIT WOULD CARRY - the staged content, `git show :<path>`. ⛔ THE QUESTION A "

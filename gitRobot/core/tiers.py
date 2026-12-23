@@ -188,18 +188,30 @@ MEDIATED_ELSEWHERE: dict[str, str] = {
             "step, and the merge half is the half that needs a clean tree and an audit row",
     "switch": "switch(branch=…)",
     "merge": "merge(branch=…, reason=…)",
-    "rebase": "rebase(onto=…, reason=…)",
-    # ⚠ THE TWO PLUMBING COMMANDS `squash` IS BUILT FROM. A caller who has worked out
-    # that commit-tree collapses a range is reaching for the right operation through the
-    # wrong door, and the generic "not an allow-listed read" would send them looking for
-    # a way around rather than at the tool that does it with the published-history guard.
-    "commit-tree": "squash(onto=…, message=…, reason=…)",
-    "update-ref": "squash(onto=…, message=…, reason=…) moves the branch as part of a "
-                  "squash; there is no general branch-pointer write, because one would "
-                  "reach every Tier 1 outcome without naming any of them",
     "rm": "remove_files(paths=[…], reason=…)",
     "mv": "remove_files(...) plus stage(...) — a rename is a delete and an add, and "
           "gitRobot would rather you see both",
+}
+
+
+# ⛔ NOTHING HERE REWRITES HISTORY. `squash` (2026-08-29) and `rebase` were both served until
+# 2026-12-23, while the startup text said history-rewriting was "not exposed". Tim, that day, of
+# squash: "that was never meant to be exposed"; of rebase: "I don't think we should be allowing
+# it". Audited uses at removal: squash 7, five of them in the last three days; rebase 0. The guard
+# both had, refusing commits already on the remote, does not protect unpublished ones.
+# These are ABSENT, not mediated elsewhere, so the refusal must not say "use another tool here".
+_NO_REWRITE = (
+    "gitRobot does not rewrite history: it has no squash, no rebase and no branch-pointer write. "
+    "To take in another branch: merge(branch=…, reason=…). To correct a commit, add a new one. "
+    "If an unpublished commit recorded no verdicts, record them at its own tree: "
+    "worktree(action='add', ref=<sha>), run the checkers there, then worktree(action='remove', "
+    "name=…). If a commit really must be rewritten, stop and ask: that is a human's decision, "
+    "carried out outside this server.")
+
+ABSENT_BY_DESIGN: dict[str, str] = {
+    "rebase": _NO_REWRITE,
+    "commit-tree": _NO_REWRITE,
+    "update-ref": _NO_REWRITE,
 }
 
 

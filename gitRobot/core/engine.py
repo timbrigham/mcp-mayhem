@@ -461,6 +461,8 @@ class GitRobot:
                 # goes looking for a way around the wall instead.
                 alternative = (f"That operation is mediated, not forbidden — use "
                                f"{elsewhere}. `read` is the read-only surface.")
+            elif op in tiers.ABSENT_BY_DESIGN:
+                alternative = tiers.ABSENT_BY_DESIGN[op]
             else:
                 alternative = (
                     f"Read operations available: {allowed}. If this is a MUTATION use the "
@@ -2416,8 +2418,8 @@ class GitRobot:
                     f"  · evidence_stale — the CHECKER or BRIEF moved, so verdicts died for files "
                     f"that did not change. Same remedy, different cause; worth knowing which so "
                     f"you do not go hunting content that never moved.\n"
-                    f"⚠ SQUASH IS NOT THE REMEDY FOR EITHER. It is remediation for a backlog that "
-                    f"recorded nothing, and rewriting history on every push to satisfy a rule that "
+                    f"⚠ SQUASHING IS NOT THE REMEDY FOR EITHER, and gitRobot has none. "
+                    f"Rewriting history on every push to satisfy a rule that "
                     f"exists BECAUSE intermediate commits are permanent is self-defeating. ⚠ NOTE "
                     f"the standing defect behind this: some mechanical steps in the commit set are "
                     f"recorded only against the TIP rather than at precommit, so intermediates go "
@@ -2815,7 +2817,7 @@ class GitRobot:
         #
         # ⚠ AND THE RATIONALE NEVER FIT MERGE ANYWAY. It is "carried across a branch change,
         # so it ends up committed on a branch it was never written for" — but a merge brings
-        # another branch INTO HEAD and leaves you where you were. switch/rebase/squash are
+        # another branch INTO HEAD and leaves you where you were. switch is
         # unchanged; this was a grouping error, not a relaxation.
         #
         # Tim, 2026-09-10: "maybe documentation when files are carried forward at most ..
@@ -2838,7 +2840,7 @@ class GitRobot:
             if in_progress:
                 # ⚠ LEAVING THE CONFLICT IN PLACE WOULD BRICK THE SERVER. Every
                 # branch-moving op here requires a clean tree, so a conflicted checkout
-                # refuses commit, switch, merge, rebase and squash alike — each with a
+                # refuses commit, switch and merge alike — each with a
                 # "tree is dirty" message that names the symptom and not the cause. And
                 # gitRobot has no conflict-resolution path to offer, so it cannot be the
                 # thing that left one behind.
@@ -3138,201 +3140,6 @@ class GitRobot:
                 "by_step": ans.get("owed_by_step") or {},
                 "owed": owed[:50], "owed_truncated": len(owed) > 50,
                 "prices": IMPORTS_UNJUDGED_SCOPE}
-
-    def rebase(self, onto: str, *, reason: str) -> dict:
-        """Rebase HEAD onto another ref. Refused while dirty, AND refused when it
-        would rewrite commits that are already on the remote.
-
-        ⚠ The second guard is the one that matters. Rebasing published commits
-        rewrites history other checkouts already have; the recovery is manual and
-        the damage is invisible until someone else pulls. gitRobot cannot make
-        that safe, so it declines to be the thing that made it easy.
-        """
-        if not onto or onto.startswith("-"):
-            raise UsageError(f"{onto!r} is not a ref")
-        if not (isinstance(reason, str) and reason.strip()):
-            raise UsageError("rebase requires a non-empty reason")
-        args = {"onto": onto}
-        self._require_clean("rebase", args, f"rebasing onto {onto!r}", reason=reason)
-
-        published = self._published_commits_rewritten_by(onto)
-        if published:
-            raise self._refuse(
-                "rebase", args,
-                f"this would rewrite {published} commit(s) that are already on the remote. "
-                f"Rewriting published history breaks every checkout that already has it, "
-                f"and the damage only surfaces when someone else pulls.",
-                "Merge instead: merge(branch=…, reason=…). If the history really must be "
-                "rewritten, that is a deliberate human operation, not an agent one.",
-                reason=reason, refusal_class="policy"
-            )
-        result = self.git.run(["rebase", onto], timeout=900)
-        return self._receipt("rebase", args, "allowed" if result.ok else "failed",
-                             reason=reason, detail=result.output,
-                             extra={"output": result.output, "ok": result.ok})
-
-    def squash(self, onto: str, message_file: str, *, reason: str) -> dict:
-        """Replace ``onto..HEAD`` with ONE commit carrying HEAD's EXISTING tree.
-
-        ⚠⚠ THE MESSAGE IS READ FROM A FILE, NEVER PASSED AS AN ARGUMENT — same as
-        `commit`, and the first cut of this method got it wrong. It shipped with
-        ``-m <message>`` on argv, which contradicted `commit`'s own stated rule for the
-        one thing both tools produce: a commit object. Caught by ZeroParadox 2026-08-29,
-        and the argument is that a SQUASH message is strictly worse than a commit
-        message on every axis the rule names — it summarises N commits, so it is longer,
-        more likely to quote prose, and more likely to carry a glyph. This corpus writes
-        ε₀, ⊥ and p-adic notation into prose constantly. R-SHELL: "CONTENT NEVER TRAVELS
-        ON A COMMAND LINE — argv breaks on LENGTH (Windows caps at ~32k), QUOTING and
-        ENCODING; move it by file or stdin." Only the PATH goes on argv, via `-F`.
-
-        ⭐⭐ WHY THIS EXISTS AT ALL: `can_push` WALKS EVERY COMMIT, SO INTERMEDIATES
-        ARE THE PROBLEM. Measured 2026-08-29 on the convergence run:
-
-            can_push(origin/illustrated..HEAD)      REFUSED  short 31/31
-            can_push(origin/illustrated..<squashed>) REFUSED  short  1/1
-
-        Every one of those 31 recorded nothing (`admission_state: UNSET, required: 0`),
-        because they were intermediate states of a single remediation — fix, commit,
-        fix, commit. `can_push` is right to refuse them: they are just as published as
-        the tip, and "fetchable, bisectable, citable forever" is its own docstring's
-        phrase. The two honest ways out are to certify all 31 after the fact, which
-        `crossref` would correctly flag BACKFILLED, or to stop creating 31 published
-        commits. This is the second. **It relaxes no gate** — it makes the published
-        history equal to the tree that actually passed.
-
-        ⚠⚠ commit-tree, NOT `reset --soft` + commit, AND THE DIFFERENCE IS THE POINT.
-        The ordinary squash idiom moves the branch and rebuilds the commit FROM THE
-        INDEX, so the result depends on index state at the moment it runs. This takes
-        HEAD's existing tree OBJECT and gives it a new parent: the tree is not
-        recomputed, it is reused by id. Verified below rather than assumed. Nothing
-        reads or writes the index or the working tree, which is why this is reachable
-        where `reset` is not — §3 Tier 1 refuses `reset --hard` for destroying
-        uncommitted state, and this cannot touch any.
-
-        ⚠ MEASURED THE DAY THIS WAS WRITTEN, and it is the fact that makes the
-        operation worth having: verdict records survive it. A probe commit built with
-        this exact shape (same tree, new sha, new parent) returned an identical
-        inventory to HEAD — 18/19, same rows, same STALE. Coverage is content-keyed on
-        (step, path, blob), so an identical tree inherits every verdict. Squashing does
-        NOT force a re-sweep.
-
-        ⚠ THE PUBLISHED GUARD IS THE SAME ONE `rebase` USES, for the same reason:
-        rewriting commits someone has already pulled breaks their checkout and the
-        damage only surfaces later. Refused, not flagged.
-
-        ⚠ THE OLD TIP IS NAMED IN THE RECEIPT because after this the old commits are
-        unreferenced. They are not gone — git keeps them until gc — and the receipt is
-        how a person finds them again. An irreversible-looking operation that records
-        no way back is how §7's audit stops being an audit.
-        """
-        if not onto or onto.startswith("-"):
-            raise UsageError(f"{onto!r} is not a ref")
-        if not (isinstance(reason, str) and reason.strip()):
-            raise UsageError("squash requires a non-empty reason")
-        if not (isinstance(message_file, str) and message_file.strip()):
-            raise UsageError(
-                "squash requires message_file=<path>; the message is read from a file, "
-                "never passed as an argument. Write the message to a file and name it.")
-        msg_path = Path(message_file)
-        if not msg_path.is_file():
-            raise UsageError(f"message file not found: {msg_path}")
-        if not msg_path.read_text(encoding="utf-8").strip():
-            raise UsageError(f"message file is empty: {msg_path}")
-
-        args = {"onto": onto, "message_file": str(msg_path)}
-        self._require_clean("squash", args, f"squashing {onto!r}..HEAD", reason=reason)
-
-        # ⚠ A DETACHED HEAD HAS NO BRANCH TO MOVE. Refuse rather than silently
-        # leaving the new commit unreferenced, which looks like success and loses it.
-        head_ref = self.git.run(["symbolic-ref", "--quiet", "HEAD"])
-        branch = (head_ref.stdout or "").strip()
-        if not head_ref.ok or not branch.startswith("refs/heads/"):
-            raise self._refuse(
-                "squash", args,
-                "HEAD is detached, so there is no branch to move; the squashed commit "
-                "would be created and immediately unreferenced.",
-                "Check out the branch you mean to rewrite first.",
-                reason=reason, refusal_class="operational")
-
-        published = self._published_commits_rewritten_by(onto)
-        if published:
-            raise self._refuse(
-                "squash", args,
-                f"this would rewrite {published} commit(s) that are already on the "
-                f"remote. Rewriting published history breaks every checkout that "
-                f"already has it, and the damage only surfaces when someone else pulls.",
-                "Squash only unpublished work. Confirm with "
-                "read(op='branch', args=['-r','--contains','<oldest sha>']) — an empty "
-                "result means no remote has it.",
-                reason=reason, refusal_class="policy")
-
-        count = self.git.run(["rev-list", "--count", f"{onto}..HEAD"])
-        n = int(count.stdout.strip()) if count.ok and count.stdout.strip().isdigit() else 0
-        if n == 0:
-            raise self._refuse(
-                "squash", args,
-                f"{onto}..HEAD is empty — there is nothing to squash.",
-                "Check the base ref: read(op='log', args=['--oneline', f'{onto}..HEAD']).",
-                reason=reason, refusal_class="operational")
-
-        old_tip = self.git.run(["rev-parse", "HEAD"]).stdout.strip()
-        tree = self.git.run(["rev-parse", "HEAD^{tree}"])
-        if not tree.ok or not tree.stdout.strip():
-            raise UsageError("could not resolve HEAD's tree")
-        tree_id = tree.stdout.strip()
-
-        # ⚠ `-F <path>`: the PATH travels on argv, the CONTENT never does. Same shape as
-        # `commit`'s `--file`, for the same reason.
-        made = self.git.run(["commit-tree", tree_id, "-p", onto, "-F", str(msg_path)],
-                            timeout=120)
-        if not made.ok or not made.stdout.strip():
-            return self._receipt("squash", args, "failed", reason=reason,
-                                 detail=made.output,
-                                 extra={"output": made.output, "ok": False})
-        new_sha = made.stdout.strip()
-
-        # ⚠⚠ VERIFY THE TREE CARRIED BEFORE MOVING THE BRANCH. The whole safety
-        # argument is "the tree object is reused, not recomputed". Asserting it after
-        # the fact is what separates this from hoping.
-        check = self.git.run(["rev-parse", f"{new_sha}^{{tree}}"])
-        if check.stdout.strip() != tree_id:
-            return self._receipt(
-                "squash", args, "failed", reason=reason,
-                detail=(f"refusing to move {branch}: squashed commit {new_sha} has tree "
-                        f"{check.stdout.strip()}, expected {tree_id}"),
-                extra={"ok": False, "expected_tree": tree_id,
-                       "got_tree": check.stdout.strip()})
-
-        moved = self.git.run(["update-ref", "-m", f"squash: {reason}", branch, new_sha,
-                              old_tip], timeout=120)
-        decision = "allowed" if moved.ok else "failed"
-        return self._receipt(
-            "squash", args, decision, reason=reason, detail=moved.output,
-            extra={"ok": moved.ok, "branch": branch, "onto": onto,
-                   "commits_squashed": n, "old_tip": old_tip,
-                   "new_sha": new_sha, "tree": tree_id, "output": moved.output})
-
-    def _published_commits_rewritten_by(self, onto: str) -> int:
-        """How many commits a rebase onto ``onto`` would rewrite that are ALREADY upstream.
-
-        The set a rebase rewrites is ``onto..HEAD``. Of those, the ones the remote
-        has not seen are ``onto..HEAD --not @{upstream}``. The difference is what
-        would be rewritten out from under anyone who already pulled.
-
-        Returns 0 when there is no upstream to compare against: nothing has been
-        published, so nothing can be republished. Counting conservatively the other
-        way would refuse every rebase on a fresh branch.
-        """
-        def _count(argv: list[str]) -> Optional[int]:
-            res = self.git.run(argv)
-            token = res.stdout.strip()
-            return int(token) if res.ok and token.isdigit() else None
-
-        total = _count(["rev-list", "--count", f"{onto}..HEAD"])
-        unpublished = _count(["rev-list", "--count", f"{onto}..HEAD", "--not", "@{upstream}"])
-        if total is None or unpublished is None:
-            return 0
-        return max(0, total - unpublished)
 
     # -- remote state ----------------------------------------------------------
 

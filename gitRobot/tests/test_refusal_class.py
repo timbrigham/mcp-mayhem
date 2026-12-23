@@ -86,8 +86,8 @@ EXPECTED_CLASSES = {
     "commit:gate": 1, "commit:operational": 1, "guard_tier1:policy": 1,
     "merge:operational": 1, "preflight:operational": 2, "pull_request:operational": 1,
     "pull_request:policy": 2, "push:operational": 3, "push:policy": 2,
-    "read:allowlist": 1, "read:policy": 1, "rebase:policy": 1, "remove_files:policy": 2,
-    "squash:operational": 2, "squash:policy": 1, "stage:policy": 2, "unstage:policy": 1,
+    "read:allowlist": 1, "read:policy": 1, "remove_files:policy": 2,
+    "stage:policy": 2, "unstage:policy": 1,
     "worktree:operational": 1, "worktree:policy": 3,
 }
 

@@ -108,8 +108,8 @@ def test_the_gate_sees_the_MERGED_tree_not_the_pre_merge_one(robot, repo):
 def test_a_failing_gate_leaves_no_merge_commit_and_a_clean_tree(robot, repo):
     """⛔ A REFUSAL THAT LEAVES A MESS IS NOT A REFUSAL. `--no-commit` means a failing gate
     has a half-applied merge sitting in the index, and every branch-moving op in this server
-    requires a clean tree — so failing to abort would brick commit, switch, merge, rebase and
-    squash alike, each reporting "the tree is dirty" and none naming the cause."""
+    requires a clean tree — so failing to abort would brick commit, switch and merge
+    alike, each reporting "the tree is dirty" and none naming the cause."""
     _install_content_gate(repo)
     _feature_branch(repo, {POISON: "bad\n"})
     before = _head(robot)

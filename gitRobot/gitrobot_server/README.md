@@ -42,8 +42,6 @@ server.
 | `fetch(prune?, reason?, repo_mode?)` | 2 | update remote-tracking refs |
 | `switch(branch, create?, reason?)` | 2 | refused while dirty |
 | `merge(branch, reason)` | 2 | `--no-ff`; accepts any commit-ish; uncommitted work on untouched paths is carried forward and listed |
-| `rebase(onto, reason)` | 2 | refused while dirty or if it would rewrite pushed commits |
-| `squash(onto, message_file, reason)` | 2 | remediation only; refused if any commit in the range is already on the remote |
 | `branch_delete(name, reason)` | 2 | safe delete only |
 | `tag_create(name, reason, message_file?)` | 2 | annotated tags; no deletion |
 | `remove_files(paths[], reason, cached?, repo_mode?)` | 2 | `git rm` on named paths |
