@@ -84,8 +84,9 @@ default 3). If nothing is listening on the port at all, it is restarted on the f
 The supervisor also backs up a git repository of run data, by default and with no manifest
 keys needed. Every `backupMinutes` (manifest
 top level, default 30) it commits and pushes the repository at `backupRepo` (default
-`..\.mcp-local` beside this folder; `${McpRoot}` is allowed). The backup never stops the poll
-loop, and every outcome, including failures, is written to `last-backup.json` in that
+`..\.mcp-local` beside this folder; `${McpRoot}` is allowed). Backups and side jobs run in a
+separate process (`Maintain-Mcp.ps1`), one pass at a time, so a slow one never delays a health
+check; a pass that runs longer than 10 minutes is logged. Every outcome, including failures, is written to `last-backup.json` in that
 repository.
 
 Per server, two optional jobs run the server's own command as a separate process:

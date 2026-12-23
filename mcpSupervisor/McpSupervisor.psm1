@@ -32,7 +32,12 @@ function Write-McpLog {
     New-Item -ItemType Directory -Path $script:LogDir -Force | Out-Null
   }
   $line = '{0}  {1,-5}  {2}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Level, $Message
-  Add-Content -Path $script:SupervisorLog -Value $line
+  # The maintenance process and mcp.ps1 write this file too, and Add-Content throws while another
+  # writer holds it. A log line must never stop the poll loop, so retry, then settle for the host.
+  for ($i = 0; $i -lt 20; $i++) {
+    try { Add-Content -Path $script:SupervisorLog -Value $line -ErrorAction Stop; break }
+    catch { Start-Sleep -Milliseconds 25 }
+  }
   Write-Host $line
 }
 
@@ -566,7 +571,8 @@ function Invoke-McpServerJob {
   $tmpErr = [IO.Path]::GetTempFileName()
   try {
     $exe = Resolve-McpExe -Server $Server
-    $envObj = $Server.start.env
+    $envObj = $null      # `env` is optional, and strict mode throws on a missing property
+    if ($Server.start.PSObject.Properties.Name -contains 'env') { $envObj = $Server.start.env }
     if ($envObj) {
       foreach ($p in $envObj.PSObject.Properties) {
         $saved[$p.Name] = [Environment]::GetEnvironmentVariable($p.Name)
@@ -622,6 +628,107 @@ function Invoke-McpSideJobs {
     if ($Tick % $every -ne 0) { continue }
     $r = Invoke-McpServerJob -Server $s -Spec 'sideJob' -NoHashRequired
     if (-not $r.Ok) { Write-McpLog -Level 'ERROR' -Message "sideJob: $($r.Error)" }
+  }
+}
+
+function Test-McpSideJobDue {
+  # Is any server's `sideJob` due on this tick? The same rule Invoke-McpSideJobs applies.
+  param([Parameter(Mandatory)]$Manifest, [Parameter(Mandatory)][int]$Tick)
+  foreach ($s in $Manifest.servers) {
+    if ($s.PSObject.Properties.Name -notcontains 'sideJob') { continue }
+    $every = 1
+    if ($s.sideJob.PSObject.Properties.Name -contains 'everyTicks') { $every = [Math]::Max(1, [int]$s.sideJob.everyTicks) }
+    if ($Tick % $every -eq 0) { return $true }
+  }
+  return $false
+}
+
+function Invoke-McpMaintenance {
+  <#
+    .SYNOPSIS
+      The side jobs, then the backup. Runs in Maintain-Mcp.ps1's own process, never in the loop.
+
+    One at a time, held by a named mutex that Windows releases if the holder dies. The supervisor
+    already starts only one; the mutex covers a supervisor that restarted while its last one was
+    still working, where two passes would `git add` in the same repository at once.
+    Returns $false if another pass holds it.
+  #>
+  param([Parameter(Mandatory)]$Manifest, [Parameter(Mandatory)][int]$Tick,
+        [switch]$SideJobs, [switch]$Backup)
+  $key = ($script:LogDir.ToLower() -replace '[^a-z0-9]', '_')
+  $mutex = New-Object System.Threading.Mutex($false, "Local\mcpMaintenance_$key")
+  $held = $false
+  try {
+    try { $held = $mutex.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $held = $true }
+    if (-not $held) {
+      Write-McpLog -Level 'WARN' -Message "maintenance: another pass is still running - tick $Tick skipped."
+      return $false
+    }
+    if ($SideJobs) { Invoke-McpSideJobs -Manifest $Manifest -Tick $Tick }
+    if ($Backup) {
+      $repo = if ($Manifest.PSObject.Properties.Name -contains 'backupRepo') { Resolve-McpToken $Manifest.backupRepo } else { Join-Path $script:McpRoot '..\.mcp-local' }
+      $null = Invoke-McpBackup -RepoPath $repo -Reason "supervisor tick $Tick" -Manifest $Manifest
+      if ($Manifest.PSObject.Properties.Name -contains 'extraBackupRepos') {
+        foreach ($extra in $Manifest.extraBackupRepos) {
+          $null = Invoke-McpBackup -RepoPath (Resolve-McpToken ([string]$extra)) -Reason "supervisor tick $Tick" -NoStreams
+        }
+      }
+    }
+    return $true
+  } finally {
+    if ($held) { $mutex.ReleaseMutex() }
+    $mutex.Dispose()
+  }
+}
+
+function New-McpMaintenanceState {
+  return @{ Process = $null; Started = $null; Warned = 0; SideJobs = $false; Backup = $false }
+}
+
+function Step-McpMaintenance {
+  <#
+    .SYNOPSIS
+      Called once per poll: start due maintenance in its own process, and return AT ONCE.
+
+    MEASURED 2026-12-23: side jobs and the backup ran inside the poll loop with -Wait. On a
+    saturated disk one pass took 27 minutes (20:01:37 to 20:29:16 UTC), and for all of it no server
+    was health-checked: a crash would have gone unnoticed. Neither may hold up the loop again.
+
+    Work that falls due while a pass is running is remembered and started when it ends. A pass that
+    runs long is logged every 10 minutes and never killed: it may be mid-commit or mid-export.
+    Never throws.
+  #>
+  param([Parameter(Mandatory)][hashtable]$State, [Parameter(Mandatory)]$Manifest,
+        [Parameter(Mandatory)][int]$Tick, [switch]$BackupDue)
+  try {
+    if ($BackupDue) { $State.Backup = $true }
+    if (Test-McpSideJobDue -Manifest $Manifest -Tick $Tick) { $State.SideJobs = $true }
+    if ($State.Process) {
+      if (-not $State.Process.HasExited) {
+        $mins = [int][Math]::Floor(((Get-Date) - $State.Started).TotalMinutes)
+        if ($mins -ge ($State.Warned + 10)) {
+          $State.Warned = $mins
+          Write-McpLog -Level 'WARN' -Message "maintenance: pid $($State.Process.Id) has been running for $mins minutes; the next pass waits for it."
+        }
+        return
+      }
+      if ($State.Process.ExitCode -ne 0) {
+        Write-McpLog -Level 'ERROR' -Message "maintenance: pid $($State.Process.Id) exited $($State.Process.ExitCode)."
+      }
+      $State.Process.Dispose()
+      $State.Process = $null
+    }
+    if (-not ($State.SideJobs -or $State.Backup)) { return }
+    $script = Join-Path $script:McpRoot 'Maintain-Mcp.ps1'
+    $jobArgs = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$script`" -Tick $Tick"
+    if ($State.SideJobs) { $jobArgs += ' -SideJobs' }
+    if ($State.Backup) { $jobArgs += ' -Backup' }
+    $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $jobArgs -WindowStyle Hidden -PassThru
+    $null = $p.Handle      # PS 5.1 only reports ExitCode if the handle was opened while it ran
+    $State.Process = $p; $State.Started = Get-Date; $State.Warned = 0
+    $State.SideJobs = $false; $State.Backup = $false
+  } catch {
+    Write-McpLog -Level 'ERROR' -Message "maintenance: could not start - $($_.Exception.Message)"
   }
 }
 
@@ -802,4 +909,5 @@ Export-ModuleMember -Function `
   Get-McpServerProcess, Test-McpHttp, Get-McpHealth, Get-McpRepairAction, Stop-McpServer, Test-McpRequiredEnv, `
   Resolve-McpExe, Start-McpServer, Repair-McpServer, `
   Test-McpStreamIntact, Split-McpLargeStream, Join-McpStreamParts, Invoke-McpBackup, Get-McpBackupAge, `
-  Invoke-McpServerJob, Test-McpExportCarried, Invoke-McpSideJobs
+  Invoke-McpServerJob, Test-McpExportCarried, Invoke-McpSideJobs, `
+  Test-McpSideJobDue, Invoke-McpMaintenance, New-McpMaintenanceState, Step-McpMaintenance

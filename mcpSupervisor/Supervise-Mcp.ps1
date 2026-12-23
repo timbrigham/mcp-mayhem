@@ -83,6 +83,7 @@ if ($manifest.PSObject.Properties.Name -contains 'extraBackupRepos') {
   $extraBackupRepos = @($manifest.extraBackupRepos | ForEach-Object { Resolve-McpToken ([string]$_) })
 }
 $lastBackupTick = 0
+$maintenance = New-McpMaintenanceState
 
 Write-McpLog "supervisor starting (pid $PID, poll ${poll}s, $($manifest.servers.Count) servers, backup every ${backupMins}m -> $backupRepo$(if ($extraBackupRepos) { ' + ' + ($extraBackupRepos -join ', ') }))"
 
@@ -124,20 +125,11 @@ try {
       Write-McpLog "heartbeat: all $($manifest.servers.Count) servers healthy"
     }
 
-    # Side jobs (verdictLedger's JSON mirror): their own processes, outside every server's
-    # write path. Invoke-McpSideJobs never throws, for the same reason the backup must not.
-    Invoke-McpSideJobs -Manifest $manifest -Tick $tick
-
-    # ⚠ Backup LAST, and never inside the per-server try: a git failure must not be
-    # mistaken for a server fault. Invoke-McpBackup is written never to throw, so the
-    # poll loop -- the reason this process exists -- cannot be killed by a backup.
-    if (($tick - $lastBackupTick) -ge $backupEvery) {
-      $lastBackupTick = $tick
-      $null = Invoke-McpBackup -RepoPath $backupRepo -Reason "supervisor tick $tick" -Manifest $manifest
-      foreach ($extra in $extraBackupRepos) {
-        $null = Invoke-McpBackup -RepoPath $extra -Reason "supervisor tick $tick" -NoStreams
-      }
-    }
+    # Side jobs and the backup run in ONE separate process (Maintain-Mcp.ps1). This only starts
+    # it and returns: nothing here may wait on them. See Step-McpMaintenance for what that cost.
+    $backupDue = ($tick - $lastBackupTick) -ge $backupEvery
+    if ($backupDue) { $lastBackupTick = $tick }
+    Step-McpMaintenance -State $maintenance -Manifest $manifest -Tick $tick -BackupDue:$backupDue
     Start-Sleep -Seconds $poll
   }
 } finally {
