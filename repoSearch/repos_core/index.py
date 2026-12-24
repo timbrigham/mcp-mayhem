@@ -63,7 +63,12 @@ CREATE VIRTUAL TABLE IF NOT EXISTS words USING fts5(
     text, names, content='', tokenize='unicode61 remove_diacritics 2');
 """
 
-_CAMEL_NAME = re.compile(r"\w*[a-z][A-Z]\w*")
+# ⚠ TWO STEPS, NOT ONE PATTERN. `\w*[a-z][A-Z]\w*` is quadratic in the length of a word that has
+# no hump, and `re` holds the interpreter lock throughout. Measured 2026-12-24: a 33,577-character
+# word in a Busy Beaver proof froze the whole server for over a minute, and the supervisor
+# restarted it mid-load.
+_WORD = re.compile(r"\w+")
+_HUMP = re.compile(r"[a-z][A-Z]")
 _PARTS = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+|[^\W\d_A-Za-z]+")
 _TOKEN = re.compile(r'"[^"]*"\*?|[()]|[^\s()"]+')
 
@@ -84,7 +89,8 @@ def split_name(name: str) -> str:
 def names_of(text: str) -> str:
     """Every camelCase identifier once, split into its parts IN ORDER, so the phrase "one sided
     shift" finds `oneSidedShift`. The separator word stops a phrase running into the next name."""
-    return " zqzq ".join(split_name(n) for n in dict.fromkeys(_CAMEL_NAME.findall(text)))
+    return " zqzq ".join(split_name(n) for n in dict.fromkeys(_WORD.findall(text))
+                         if _HUMP.search(n))
 
 
 def fts_query(q: str) -> tuple[str, list[str]]:
@@ -306,6 +312,22 @@ class Index:
 
     # ---------------------------------------------------------------- reading
 
+    def _unavailable(self, c, repo: Optional[str] = None) -> list[dict]:
+        """Versions asked for that upstream did not supply, latest attempt each. Kept because a
+        citation to something that has vanished is a fact worth answering with."""
+        return [dict(zip(("repo", "ref", "label", "as_of", "reason"), r)) for r in c.execute(
+            "SELECT repo, ref, label, finished_at, error FROM requests q WHERE state='failed' AND "
+            "(? IS NULL OR repo=?) AND NOT EXISTS (SELECT 1 FROM requests d WHERE d.repo=q.repo "
+            "AND d.ref=q.ref AND d.id>q.id) ORDER BY repo, ref", (repo, repo))]
+
+    def _refuse_unavailable(self, c, repo: str, commit: str) -> None:
+        for u in self._unavailable(c, repo) if len(commit) >= 7 else ():
+            if u["ref"].startswith(commit.lower()) or commit.lower().startswith(u["ref"]):
+                raise RepoError(
+                    "%s@%s was requested and was not available as of %s: %s"
+                    % (u["repo"], u["ref"], u["as_of"], u["reason"]),
+                    "upstream supplies it again and add_versions is called for it", "unavailable")
+
     def _select(self, c, repos: Optional[list[str]], versions: Optional[list[str]]) -> list[tuple]:
         """[(version id, repo, sha)] the caller asked for. An unknown name is a REFUSAL: a
         search over nothing must never read as "not found"."""
@@ -334,6 +356,9 @@ class Index:
         return rows
 
     def _one(self, c, repo: str, commit: str) -> tuple:
+        if not c.execute("SELECT 1 FROM versions v JOIN repos r ON r.id=v.repo_id WHERE r.name=? "
+                         "AND v.sha GLOB ?", (repo, commit.lower() + "*")).fetchone():
+            self._refuse_unavailable(c, repo, commit)
         rows = self._select(c, [repo], [commit])
         if len(rows) != 1:
             raise RepoError("commit %s matches %d held versions of %s" % (commit, len(rows), repo),
@@ -526,14 +551,15 @@ class Index:
                 "(SELECT json_group_array(label) FROM labels WHERE version_id=v.id) FROM versions v "
                 "JOIN repos r ON r.id=v.repo_id WHERE ? IS NULL OR r.name=? ORDER BY r.name, "
                 "v.committed_at", (repo, repo)).fetchall()
-        if repo and not rows:
+            gone = self._unavailable(c, repo)
+        if repo and not rows and not gone:
             raise RepoError("no indexed version of %s" % repo, "repo is one that add_versions has "
                             "indexed; versions() without repo lists them", "validation")
         held = {n: self.git.has_copy(n) for n in {r[0] for r in rows}}
         return {"total": len(rows), "versions": [
             {"repo": n, "commit": s, "committed_at": d, "indexed_at": i, "files": f,
              "text_files": t, "labels": json.loads(l), "copy_held": held[n]}
-            for n, s, d, i, f, t, l in rows]}
+            for n, s, d, i, f, t, l in rows], "unavailable": gone}
 
     def compare(self, repo: str, a: str, b: str, path_glob: Optional[str] = None,
                 limit: int = 200) -> dict:

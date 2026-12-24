@@ -2,7 +2,7 @@
 
 Run:
     python -m repos_server.server
-    # REPOSEARCH_HOME   index and git copies (default %LOCALAPPDATA%\\repoSearch)
+    # REPOSEARCH_HOME   index and git copies (default ~/repoSearch, NOT under AppData: see HOME)
     # REPOSEARCH_HOST   must be loopback (default 127.0.0.1); REPOSEARCH_PORT (default 8018)
 
 ⚠ THE MODULE PATH ``repos_server`` IS LOAD-BEARING: the supervisor identifies a server by a
@@ -40,8 +40,11 @@ from repos_server.results import (AddResult, CompareResult, LocateResult, ReadRe
                                   SearchResult, StatusResult, VersionsResult)
 
 HERE = Path(__file__).resolve().parents[1]
-HOME = Path(os.environ.get("REPOSEARCH_HOME") or Path(
-    os.environ.get("LOCALAPPDATA") or Path.home() / ".local" / "share") / "repoSearch")
+# ⚠ NOT UNDER %LOCALAPPDATA%. Measured 2026-12-24: a Microsoft Store Python has its AppData writes
+# redirected into its own package folder, while the git processes it starts write to the real one.
+# The index and the copies landed in two places, status() named a path where no index was, and
+# uninstalling that Python would have deleted the index.
+HOME = Path(os.environ.get("REPOSEARCH_HOME") or Path.home() / "repoSearch")
 HOST = os.environ.get("REPOSEARCH_HOST", "127.0.0.1")
 
 try:
@@ -159,7 +162,8 @@ async def read_file(repo: str, commit: str, path: str, start_line: int = 1,
 @mcp.tool(title="List versions", annotations=ToolAnnotations(title="List versions", **_READ))
 async def versions(repo: Optional[str] = None) -> VersionsResult:
     """Indexed versions, of one repo or of all: commit id, commit date, labels (why or from which
-    branch it was added), file counts, and whether a local copy is held."""
+    branch it was added), file counts, and whether a local copy is held. `unavailable` lists
+    versions that were asked for and that GitHub did not supply, with the date and reason."""
     return await _guard("versions", repo)
 
 

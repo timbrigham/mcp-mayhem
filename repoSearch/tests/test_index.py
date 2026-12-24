@@ -7,6 +7,7 @@ import shutil
 import stat
 import subprocess
 import threading
+import time
 
 import pytest
 
@@ -157,12 +158,35 @@ def test_accents_and_names(world):
         ix.search("a OR OR b")
 
 
+def test_one_enormous_word_does_not_freeze_the_server():
+    for word in ("a1" * 100_000, "A" * 200_000, "a" * 200_000, "1RB" * 60_000):
+        t = time.perf_counter()
+        names_of(word)
+        assert time.perf_counter() - t < 2, word[:6]          # the one-pattern version: minutes
+
+
 def test_short_ids_branches_and_wrong_pairings(world):
     ix, _, v1, v2 = world
     st = add(ix, v1[:8], "main", "f" * 8, "nope", "e" * 40)
     assert {x["ref"] for x in st["failed"]} == {"f" * 8, "nope", "e" * 40}, "\n".join(x["ref"] + ": " + x["error"] for x in st["failed"])
     got = {v["commit"]: v["labels"] for v in ix.versions("ACME/lib")["versions"]}
     assert got[v1] == [v1[:8]] and got[v2][0].startswith("main on 20")
+
+
+def test_a_version_upstream_no_longer_has_still_answers(world):
+    ix, _, v1, _ = world
+    gone = "e" * 40
+    add(ix, v1, gone)
+    add(ix, "d" * 40, repo="acme/deleted")
+    assert [u["ref"] for u in ix.versions("acme/lib")["unavailable"]] == [gone]
+    only = ix.versions("acme/deleted")
+    assert only["total"] == 0 and only["unavailable"][0]["as_of"].endswith("+00:00")
+    for repo, ref in (("acme/lib", gone), ("acme/lib", gone[:8]), ("acme/deleted", "d" * 40)):
+        with pytest.raises(RepoError, match="not available as of 20"):
+            ix.locate(repo, ref, "Exp.lean")
+    with pytest.raises(RepoError) as e:                 # never asked for: a different answer
+        ix.locate("acme/lib", "a" * 40, "Exp.lean")
+    assert "not available as of" not in str(e.value)
 
 
 def test_adding_twice_changes_nothing(world):

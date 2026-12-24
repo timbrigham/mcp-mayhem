@@ -49,6 +49,7 @@ class ReadResult(Result, total=False):
 class VersionsResult(Result, total=False):
     total: int
     versions: list[dict[str, Any]]
+    unavailable: list[dict[str, Any]]
 
 
 class CompareResult(Result, total=False):

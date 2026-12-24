@@ -65,6 +65,9 @@ On zero results it lists every `repo@commit`. An unknown repository or commit is
 empty list, and `complete: false` means versions are still queued. It says nothing about any other
 repository or commit.
 
+A version that was asked for and that GitHub did not supply is kept: `versions()` lists it under
+`unavailable` with the date and reason, and `locate` or `read_file` on it says so.
+
 ## Limits
 
 - GitHub only, public repositories only.
@@ -77,5 +80,5 @@ repository or commit.
 
 | Setting | Default | Purpose |
 |---|---|---|
-| `REPOSEARCH_HOME` | `%LOCALAPPDATA%\repoSearch` | the index and `copies/` |
+| `REPOSEARCH_HOME` | `~/repoSearch` | the index and `copies/`. Keep it out of `AppData`: a Microsoft Store Python has its writes there redirected |
 | `REPOSEARCH_HOST` / `REPOSEARCH_PORT` | `127.0.0.1` / `8018` | loopback only |

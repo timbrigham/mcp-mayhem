@@ -263,7 +263,7 @@
       }
     },
     {
-      "_comment": "repoSearch: search over pinned versions of public git repositories. Index and git copies live under REPOSEARCH_HOME (default %LOCALAPPDATA%\\repoSearch) and can reach tens of GB; keep them out of any git work tree. Loopback only; the server refuses anything else.",
+      "_comment": "repoSearch: search over pinned versions of public git repositories. Index and git copies live under REPOSEARCH_HOME (default ~/repoSearch) and can reach tens of GB; keep them out of any git work tree, and out of AppData, where a Microsoft Store Python has its writes redirected. Loopback only; the server refuses anything else.",
       "name": "repoSearch",
       "host": "127.0.0.1",
       "port": 8018,

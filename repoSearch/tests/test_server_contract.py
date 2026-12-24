@@ -52,6 +52,14 @@ def test_identity_port_and_call_log():
     assert body.index('"ZPLOG_ENABLED"] = "0"') < body.index("_serve_with_call_log")
 
 
+def test_the_default_home_is_not_under_appdata():
+    env = {k: v for k, v in os.environ.items() if k != "REPOSEARCH_HOME"}
+    r = subprocess.run([sys.executable, "-c", "import repos_server.server as s; print(s.HOME)"],
+                       cwd=HERE, env=env, capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr
+    assert "appdata" not in r.stdout.lower() and r.stdout.strip().endswith("repoSearch")
+
+
 def test_non_loopback_host_refuses_to_start():
     r = subprocess.run([sys.executable, "-c", "import repos_server.server"], cwd=HERE,
                        env=dict(os.environ, REPOSEARCH_HOST="0.0.0.0"), capture_output=True,
