@@ -173,6 +173,18 @@ def test_short_ids_branches_and_wrong_pairings(world):
     assert got[v1] == [v1[:8]] and got[v2][0].startswith("main on 20")
 
 
+def test_a_short_id_older_than_a_version_already_held(world):
+    # Measured 2026-12-24: holding a branch's newest commit (fetched without history) hid every
+    # older one from the lookup, so six real commits were reported as matching nothing.
+    ix, _, v1, v2 = world
+    add(ix, v2)
+    st = add(ix, v1[:8])
+    assert not st["failed"], st["failed"]
+    assert {v["commit"] for v in ix.versions("acme/lib")["versions"]} == {v1, v2}
+    add(ix, v1[:9])                                      # and again, once nothing is shallow
+    assert not ix.status()["failed"] and ix.search("brand new")["total"] == 1
+
+
 def test_a_version_upstream_no_longer_has_still_answers(world):
     ix, _, v1, _ = world
     gone = "e" * 40

@@ -98,7 +98,11 @@ class GitStore:
         if SHORT_RE.fullmatch(ref):
             # Commits only (tree:0), every branch and tag: the ONLY anonymous way to expand a
             # short id that also proves it belongs to this repo and is unambiguous there.
-            self._git(repo, "fetch", "-q", "--filter=tree:0", "--no-write-fetch-head", "origin",
+            # --unshallow: versions already held came without history, and git then treats their
+            # older commits as absent, so a real id "matches 0 commits" (measured 2026-12-24).
+            # It is an error on a copy that is not shallow.
+            deep = ["--unshallow"] if (self.dir(repo) / "shallow").is_file() else []
+            self._git(repo, "fetch", "-q", *deep, "--filter=tree:0", "--no-write-fetch-head", "origin",
                       "+refs/heads/*:refs/names/heads/*", "+refs/tags/*:refs/names/tags/*")
             ids = self._git(repo, "rev-parse", "--disambiguate=" + ref).decode().split()
             types = self._git(repo, "cat-file", "--batch-check=%(objecttype)",
