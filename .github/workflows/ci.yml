@@ -89,6 +89,7 @@ jobs:
           - notesSearch
           - publishRobot
           - reservoirSearch
+          - repoSearch
           - mcpSupervisor
           - voiceRobot
     steps:

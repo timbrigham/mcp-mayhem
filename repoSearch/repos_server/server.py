@@ -1,0 +1,224 @@
+"""FastMCP server: search over pinned versions of public git repositories.
+
+Run:
+    python -m repos_server.server
+    # REPOSEARCH_HOME   index and git copies (default %LOCALAPPDATA%\\repoSearch)
+    # REPOSEARCH_HOST   must be loopback (default 127.0.0.1); REPOSEARCH_PORT (default 8018)
+
+⚠ THE MODULE PATH ``repos_server`` IS LOAD-BEARING: the supervisor identifies a server by a
+command-line substring and force-kills every match, so it must not contain, or be contained in,
+any other entry's match.
+
+The HTTP call log is forced off, as in notesSearch: queries say what is being researched, and
+`.mcp-local` is pushed off this machine by the backup.
+"""
+
+from __future__ import annotations
+
+import functools
+import ipaddress
+import os
+import sys
+import threading
+from pathlib import Path
+from typing import Optional
+
+import anyio.to_thread
+from mcp.server.fastmcp import FastMCP
+from mcp.types import ToolAnnotations
+from pydantic import BaseModel, ConfigDict, Field
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from mcpcommon.calllog import serve as _serve_with_call_log  # noqa: E402
+from mcpcommon.iserror import install as _install_is_error, install_resource_classification  # noqa: E402
+
+from repos_core.gitstore import GitStore, RepoError  # noqa: E402
+from repos_core.index import Index  # noqa: E402
+from repos_server.results import (AddResult, CompareResult, LocateResult, ReadResult,  # noqa: E402
+                                  SearchResult, StatusResult, VersionsResult)
+
+HERE = Path(__file__).resolve().parents[1]
+HOME = Path(os.environ.get("REPOSEARCH_HOME") or Path(
+    os.environ.get("LOCALAPPDATA") or Path.home() / ".local" / "share") / "repoSearch")
+HOST = os.environ.get("REPOSEARCH_HOST", "127.0.0.1")
+
+try:
+    _loopback = HOST == "localhost" or ipaddress.ip_address(HOST).is_loopback
+except ValueError:
+    _loopback = False
+if not _loopback:
+    raise SystemExit("repoSearch refuses REPOSEARCH_HOST=%r: it binds loopback only "
+                     "(127.0.0.1, ::1 or localhost)" % HOST)
+
+mcp = FastMCP(
+    "repoSearch",
+    instructions="""Search over pinned versions of public git repositories kept as
+references. Several versions of one repository sit side by side. Everything is identified by
+repo + full commit id + path, and by the file's git blob id.
+
+START HERE: search(query). Words are ANDed within a file; "exact phrase"; NEAR(a b, 10);
+prefix*; OR / NOT in capitals. Case and accents are ignored. camelCase names match whole and in
+parts: `positively expansive` finds isPositivelyExpansive. There is no stemming.
+
+VERSIONS: all are searched by default. Each result is one distinct file content, with every
+version that holds it, and `not_in_versions` for searched versions of those repos that do not
+hold those exact contents (they may hold an edited copy, which is its own result).
+
+NOT FOUND: quote `searched` with it. On zero results it lists every repo@commit searched. It
+says nothing about other repositories or other commits. `complete: false` means versions are
+still being indexed.
+
+ONE FILE: read_file(repo, commit, path) for text; locate(...) gives every place and the blob id,
+and still answers when the local copy has been deleted.
+
+Only add_versions changes anything. Nothing downloaded is ever executed.""",
+    host=HOST,
+    port=int(os.environ.get("REPOSEARCH_PORT", "8018")),
+)
+
+_install_is_error(mcp)
+install_resource_classification(mcp)
+
+_READ = dict(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
+
+_INDEX: Optional[Index] = None
+_LOCK = threading.Lock()
+
+
+def index() -> Index:
+    global _INDEX
+    with _LOCK:
+        if _INDEX is None:
+            _INDEX = Index(HOME / "index.sqlite3", GitStore(HOME / "copies"))
+        return _INDEX
+
+
+async def _guard(tool: str, *args, **kwargs) -> dict:
+    try:
+        return {"ok": True, **await anyio.to_thread.run_sync(
+            lambda: functools.partial(getattr(index(), tool), *args, **kwargs)())}
+    except RepoError as exc:
+        return {"ok": False, "error_type": exc.error_type, "error": str(exc),
+                "satisfied_when": exc.satisfied_when}
+
+
+@mcp.tool(title="Search repositories", annotations=ToolAnnotations(title="Search repositories", **_READ))
+async def search(query: str, repos: Optional[list[str]] = None,
+                 versions: Optional[list[str]] = None, path_glob: Optional[str] = None,
+                 limit: int = 20, offset: int = 0) -> SearchResult:
+    """Find files holding the words of `query`, best match first.
+
+      bijective one sided shift    all words, anywhere in one file, in any order
+      "one sided shift"            the phrase; also inside a camelCase name (oneSidedShift)
+      NEAR(shift expansive, 10)    within 10 words of each other
+      expansiv*                    prefix;  a OR b;  a NOT b
+
+    A phrase or NEAR matches words as written, or the parts of one camelCase name, not a mix.
+    A name with `_`, `.` or `-` is matched as a phrase of its pieces. Files over 256 KB are
+    matched in 200-line parts (`matched_part`), so there all words must fall in one part.
+
+    `repos`: owner/name list. `versions`: commit ids (7 or more characters). An unknown one is a
+    refusal, never an empty result. `path_glob` is case-sensitive and `*` crosses folders
+    ('*.lean', 'Mathlib/*').
+
+    Each result: blob, places (repo, commit, path, url; first 20 of places_total),
+    not_in_versions, copy_held, and up to 4 best lines with line numbers (absent when the local
+    copy was deleted). `total` is exact; `limit=0` returns the count only.
+
+    `searched`: versions and files covered, files of unindexed types, and versions_digest, which
+    is equal for two searches over the same set of versions. version_list is given when nothing
+    was found or 10 or fewer versions were searched."""
+    return await _guard("search", query, repos=repos, versions=versions, path_glob=path_glob,
+                        limit=limit, offset=offset)
+
+
+@mcp.tool(title="Locate a file", annotations=ToolAnnotations(title="Locate a file", **_READ))
+async def locate(repo: Optional[str] = None, commit: Optional[str] = None,
+                 path: Optional[str] = None, blob: Optional[str] = None) -> LocateResult:
+    """Every indexed place (repo, commit, path, url) holding one exact file. Give repo, commit
+    and path, or a full git blob id. Answers from the index alone, so it still works after the
+    local copy was deleted (`copy_held` false). Covers every file of a version, including types
+    that are not searchable (`index_state`)."""
+    return await _guard("locate", repo=repo, commit=commit, path=path, blob=blob)
+
+
+@mcp.tool(title="Read a pinned file", annotations=ToolAnnotations(
+    title="Read a pinned file", readOnlyHint=True, destructiveHint=False, idempotentHint=True,
+    openWorldHint=True))
+async def read_file(repo: str, commit: str, path: str, start_line: int = 1,
+                    end_line: Optional[int] = None, allow_fetch: bool = False) -> ReadResult:
+    """Text of one file at one pinned version, at most 2,000 lines a call. The bytes are checked
+    against the recorded blob id. If the local copy is gone, this refuses unless
+    allow_fetch=true, which downloads that one file from GitHub."""
+    return await _guard("read_file", repo, commit, path, start_line=start_line,
+                        end_line=end_line, allow_fetch=allow_fetch)
+
+
+@mcp.tool(title="List versions", annotations=ToolAnnotations(title="List versions", **_READ))
+async def versions(repo: Optional[str] = None) -> VersionsResult:
+    """Indexed versions, of one repo or of all: commit id, commit date, labels (why or from which
+    branch it was added), file counts, and whether a local copy is held."""
+    return await _guard("versions", repo)
+
+
+@mcp.tool(title="Compare two versions", annotations=ToolAnnotations(title="Compare two versions", **_READ))
+async def compare(repo: str, a: str, b: str, path_glob: Optional[str] = None,
+                  limit: int = 200) -> CompareResult:
+    """Which files differ between two indexed versions of one repo: added, removed or changed
+    going from a to b, with both blob ids. path_glob='exact/path.lean' answers whether one file
+    changed. A renamed file shows as removed plus added."""
+    return await _guard("compare", repo, a, b, path_glob=path_glob, limit=limit)
+
+
+@mcp.tool(title="Index status", annotations=ToolAnnotations(title="Index status", **_READ))
+async def status() -> StatusResult:
+    """Sizes, the queue of versions waiting to be indexed, and every request that failed (with
+    the reason) and was not requested again."""
+    return await _guard("status")
+
+
+class VersionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    repo: str = Field(description="GitHub owner/name")
+    ref: str = Field(description="commit id (full, or 7+ characters), branch, tag, or HEAD")
+    label: Optional[str] = Field(default=None, max_length=200,
+                                 description="why this version is kept, e.g. what cites it")
+
+
+@mcp.tool(title="Add versions", annotations=ToolAnnotations(
+    title="Add versions", readOnlyHint=False, destructiveHint=False, idempotentHint=True,
+    openWorldHint=True))
+async def add_versions(items: list[VersionRequest]) -> AddResult:
+    """Queue versions to download from GitHub and index, up to 500 a call. Returns at once;
+    status() reports the outcome. Never replaces a version. A branch, tag or HEAD is resolved to
+    its commit when it runs, and kept as a dated label. A short id is accepted only if it matches
+    exactly one commit on the repo's branches and tags. Only searchable file types are
+    downloaded."""
+    return await _guard("add_versions", [i.model_dump() for i in items])
+
+
+@mcp.resource("docs://reposearch/readme", name="repoSearch README",
+              title="repoSearch - pinned reference repositories",
+              description="How versions are identified, what is searched, and the limits.",
+              mime_type="text/markdown")
+def _readme() -> str:
+    try:
+        return (HERE / "README.md").read_text(encoding="utf-8")
+    except OSError as exc:
+        return "README could not be read: %s" % exc
+
+
+def main() -> None:
+    os.environ["ZPLOG_ENABLED"] = "0"          # see the module docstring
+    try:
+        threading.Thread(target=index().run_background, args=(threading.Event(),), daemon=True,
+                         name="repoSearch-indexer").start()
+    except RepoError:
+        pass                                    # served as a refusal on every call
+    _serve_with_call_log(mcp, "repoSearch")
+
+
+if __name__ == "__main__":
+    main()

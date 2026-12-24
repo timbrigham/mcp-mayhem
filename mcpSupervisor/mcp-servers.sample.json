@@ -263,6 +263,33 @@
       }
     },
     {
+      "_comment": "repoSearch: search over pinned versions of public git repositories. Index and git copies live under REPOSEARCH_HOME (default %LOCALAPPDATA%\\repoSearch) and can reach tens of GB; keep them out of any git work tree. Loopback only; the server refuses anything else.",
+      "name": "repoSearch",
+      "host": "127.0.0.1",
+      "port": 8018,
+      "healthPath": "/mcp",
+      "kind": "process",
+      "start": {
+        "exe": "python",
+        "args": [
+          "-m",
+          "repos_server.server"
+        ],
+        "workingDir": "${McpRoot}\\..\\repoSearch",
+        "env": {
+          "PYTHONPATH": "${McpRoot}\\..\\repoSearch",
+          "REPOSEARCH_HOST": "127.0.0.1",
+          "REPOSEARCH_PORT": "8018"
+        }
+      },
+      "requiredEnv": [],
+      "identity": {
+        "_comment": "cmdlineMatch MUST be unique across servers: 'repos_server.server' neither contains nor is contained in any other entry's match.",
+        "processName": "python*.exe",
+        "cmdlineMatch": "repos_server.server"
+      }
+    },
+    {
       "_comment": "voiceRobot: local text-to-speech read-back of Claude Code replies (Kokoro). Runs from its OWN venv (kokoro-onnx, sounddevice, mcp; pinned in voiceRobot/requirements.lock), so `exe` is that venv's python. Model files stay outside any git work tree. Two doors on one port: POST /speak for the user-settings Stop hook, /mcp for the controls. Loopback only; the server refuses anything else. A venv python is a launcher plus a child, so two processes match the identity: that is expected.",
       "name": "voiceRobot",
       "host": "127.0.0.1",

@@ -1,0 +1,21 @@
+[project]
+name = "reposearch"
+version = "0.1.0"
+description = "Search over pinned versions of public git repositories (SQLite FTS5, partial git clones)."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+mcp = ["mcp>=1.2"]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+reposearch-mcp = "repos_server.server:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["repos_core", "repos_server"]
