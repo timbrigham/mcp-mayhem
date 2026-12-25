@@ -2,7 +2,8 @@
 
 An MCP server that searches the text of public GitHub repositories at exact commits. Use it to check
 what a repository said at the version you cited, or whether something already exists in a set of
-repositories. Only the searchable text of the versions you add is downloaded.
+repositories. It does not download whole repositories: of the file
+contents, adding a version fetches only the searchable types.
 
 It searches proof-assistant sources (Lean, Agda, Rocq, Isabelle, Metamath), TeX, Markdown and plain
 text, not general program code; the exact file types are under Matching. Several versions of one
@@ -57,10 +58,11 @@ GitHub's zip archives are not used: an archive is shaped by the repository's
 not always git's id for the file.
 
 **The index does not depend on the copies.** With a copy's folder deleted, search and `locate` still
-answer with repo, commit, path and blob id; `copy_held` turns false and results lose their matching
-lines. `read_file(allow_fetch=true)` fetches one file back for as long as GitHub still supplies it,
-so a copy deleted by hand may be the last one there is. Requesting a version that is already indexed
-does not download its copy again.
+answer with repo, commit, path and blob id; unless another held repository's copy has the same
+content, `copy_held` turns false and the result loses its matching lines.
+`read_file(allow_fetch=true)` fetches one file back for as long as GitHub still supplies it, so a
+copy deleted by hand may be the last one there is. Requesting a version that is already indexed does
+not download its copy again.
 
 The copies have a limit of 20 GB in total; the index is not counted and never trimmed. Over the
 limit, whole copies are removed: leftovers of unfinished downloads first, then the largest. Before a
@@ -98,7 +100,8 @@ A version that was asked for and that GitHub did not supply is kept: `versions()
 - GitHub only, public repositories only.
 - GitHub also serves commits that exist only in a fork of the repository, so a full id is proof of
   the contents, not proof that the commit is on one of that repository's branches. A short id is
-  checked against the branches and tags, unless it matches a version already held.
+  checked against the branches and tags, unless it matches a version already held; one
+  that matches a commit already in the local copy is accepted too.
 - Indexing waits when less than 20 GB of disk is free; `status()` shows the request still queued.
 
 ## Configuration

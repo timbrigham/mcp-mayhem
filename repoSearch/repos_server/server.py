@@ -65,8 +65,8 @@ START HERE: search(query). Words are ANDed within a file; "exact phrase"; NEAR(a
 prefix*; OR / NOT in capitals. Case and accents are ignored. camelCase names match whole and in
 parts: `positively expansive` finds isPositivelyExpansive. There is no stemming.
 
-VERSIONS: all are searched by default. Each result is one distinct file content, with every
-version that holds it, and `not_in_versions` for searched versions of those repos that do not
+VERSIONS: all are searched by default. Each result is one distinct file content, with the
+places that hold it (the total, and the first 20), and `not_in_versions` for searched versions of those repos that do not
 hold those exact contents (they may hold an edited copy, which is its own result).
 
 NOT FOUND: quote `searched` with it. On zero results it lists every repo@commit searched. It
