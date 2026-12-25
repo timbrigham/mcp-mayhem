@@ -32,7 +32,8 @@ NAME = "OCR.md"
 MODEL = "glm-ocr"
 HOST = "http://127.0.0.1:11434"
 PHOTO_EXT = (".jpg", ".jpeg", ".png")
-OTHER_IMAGE_EXT = (".heic", ".heif", ".tif", ".tiff", ".webp")     # not read, but said out loud
+# Not read, but counted out loud. Any other file type is passed over without a word.
+OTHER_IMAGE_EXT = (".heic", ".heif", ".tif", ".tiff", ".webp", ".gif", ".bmp", ".avif", ".dng", ".jp2")
 SIDE = 2000
 # What is sent, in the order tried: (longest side, [(top, bottom) of each part]). On 10 of 213
 # photos (2026-12-25) the model fell into repeating one line at the first; another size, or the page

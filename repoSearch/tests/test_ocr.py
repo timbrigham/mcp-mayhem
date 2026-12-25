@@ -105,6 +105,10 @@ def test_photos_that_were_moved_away_do_not_empty_the_file(folder, capsys):
         run(folder, "T", _reader([]), "m@1")
     assert (folder / "OCR.md").read_bytes() == before
     assert "SKIPPED 3" in capsys.readouterr().out
+    (folder / "p044.jpg").write_bytes(b"x")
+    (folder / "p045.gif").write_bytes(b"x")
+    run(folder, "T", _reader([]), "m@1")            # also said when there are photos to read
+    assert "SKIPPED 4" in capsys.readouterr().out
 
 
 def test_a_renamed_photo_keeps_its_text_without_being_read_again(folder):

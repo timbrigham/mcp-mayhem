@@ -105,12 +105,13 @@ under copyright, keep that folder private.
 Run from this folder, with [Ollama](https://ollama.com/) running, the second command reads the `.jpg` and
 `.png` photos in one folder with the `glm-ocr` model on this computer, and writes the text to `OCR.md`
 in that folder. It needs Pillow. For the pages to be searchable, the folder must be one that
-`papers.json` names, or a subfolder of one. Photos of other types, such as `.heic`, are skipped with a message.
+`papers.json` names, or a subfolder of one. Images of other common types,
+such as `.heic`, are skipped, and a message gives their number and one name.
 
 It changes none of your other files, and leaves an `OCR.md` that it did not write alone. Run again, it
 reads only new or changed photos, and the ones it could not read before. After an update of the model it
 reads every photo again and replaces the text of each one it can read, including corrections made by
-hand. The text of a photo that is no longer in the folder is dropped, unless no photos are left at all.
+hand; where the new reading fails, the earlier text stays. The text of a photo that is no longer in the folder is dropped, unless no photos are left at all.
 
 A page that could not be read is listed as `not_read` by `papers(unreadable_only=true)`. When only some
 photos of a page could not be read, results mark those as `(not read)`.
@@ -122,8 +123,8 @@ result, which names them in `photos`; there `page` is only the position within `
 **Never quote this text.** In a trial on 12 phone photos, the prose from sharp ones was close to
 word-perfect. On blurred ones the model wrote plausible wrong words, and it also got formulas wrong in
 ways that look right, left sentences out without a mark, and mixed in lines of the facing page. Each page
-found carries a `caution` saying not to quote it; the photo is what to read. In a run over 213 photos, 2
-could not be read at all.
+found carries a `caution` saying not to quote it; the photo is what to read. Of 213
+photos, 10 could not be read at first, and 2 still could not after retries in other sizes and in halves.
 
 `OCR.md` is a plain-text copy of the pages. If the book is under copyright, keep that folder private too.
 The model runs on this computer, but whatever client asks for a page receives its text.
