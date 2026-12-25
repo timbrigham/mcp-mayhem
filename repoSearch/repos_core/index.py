@@ -67,9 +67,9 @@ CREATE VIRTUAL TABLE IF NOT EXISTS words USING fts5(
 """
 
 # ⚠ TWO STEPS, NOT ONE PATTERN. `\w*[a-z][A-Z]\w*` is quadratic in the length of a word that has
-# no hump, and `re` holds the interpreter lock throughout. Measured 2026-12-24: a 33,577-character
-# word in a Busy Beaver proof froze the whole server for over a minute, and the supervisor
-# restarted it mid-load.
+# no hump, and `re` holds the interpreter lock throughout. Measured 2026-12-24: a Busy Beaver
+# proof with 28 distinct words over 5,000 characters, the longest 33,577, froze the whole server for
+# over a minute, and the supervisor restarted it mid-load.
 _WORD = re.compile(r"\w+")
 _HUMP = re.compile(r"[a-z][A-Z]")
 _PARTS = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+|[^\W\d_A-Za-z]+")

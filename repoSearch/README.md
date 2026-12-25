@@ -1,18 +1,33 @@
 # repoSearch
 
-Search over pinned versions of public git repositories kept as references, served to this host
-only. Several versions of one repository sit side by side, and every result can be fetched again
-from git without cloning the repository. SQLite FTS5 and the `git` command line; no third-party
-dependency beyond the `mcp` SDK every server here uses.
+An MCP server that searches the text of public GitHub repositories at exact commits. Use it to check
+what a repository said at the version you cited, or whether something already exists in a set of
+repositories. Only the searchable text of the versions you add is downloaded.
 
-HTTP on `127.0.0.1:8018`, supervised by `mcpSupervisor`.
+It searches proof-assistant sources (Lean, Agda, Rocq, Isabelle, Metamath), TeX, Markdown and plain
+text, not general program code; the exact file types are under Matching. Several versions of one
+repository can be held side by side.
+
+## Quick start
+
+Needs Python 3.11 or later, `git` on the path, and the `mcp` package. From this folder:
+
+    python -m pytest -q                 # needs pytest; uses a local git repository, no network
+    python -m repos_server.server       # http://127.0.0.1:8018/mcp, this host only
+
+Connect an MCP client, call `add_versions`, and search once `status()` shows it done:
+
+    add_versions(items=[{"repo": "owner/name", "ref": "<commit id, branch or tag>"}])
+    search(query="\"one sided shift\"")
+
+[`mcpSupervisor`](../mcpSupervisor/) can keep it running on Windows.
 
 ## How a file is identified
 
 `owner/repo` + full commit id + path, plus the file's git blob id. Branches, tags and short ids are
 resolved to a commit when a version is added and kept only as labels. Adding a version never
 replaces another. The same bytes in several versions or forks are indexed once and returned as
-one result that lists every place.
+one result, with the total number of places and the first 20 of them.
 
 | Table | One row per |
 |---|---|
@@ -25,48 +40,52 @@ one result that lists every place.
 | tool | answers |
 |---|---|
 | `search(query, repos, versions, path_glob, limit, offset)` | files holding all the words, phrase or `NEAR`, with the best lines |
-| `read_file(repo, commit, path, start_line, end_line, allow_fetch)` | text of one pinned file, checked against its blob id |
-| `locate(repo, commit, path)` or `locate(blob)` | every indexed place holding one exact file |
+| `read_file(repo, commit, path, start_line, end_line, allow_fetch)` | text of one pinned file, checked against its blob id. With `allow_fetch=true` it may download that file into `copies/` |
+| `locate(repo, commit, path)` or `locate(blob)` | where one exact file is held: the total, and up to 200 places |
 | `versions(repo)` | which versions are held, and their labels |
 | `compare(repo, a, b, path_glob)` | which files differ between two versions |
 | `status()` | sizes, queue, failed requests |
-| `add_versions(items)` | the only tool that changes anything: queue versions to fetch and index |
+| `add_versions(items)` | queue versions to fetch and index. The only tool that changes the index |
 
 ## Copies
 
 Each repository is a bare partial git clone under `copies/`. Adding a version fetches that commit's
 file list, then only files of the searchable types, so PDFs and images are never downloaded.
 
-GitHub's zip archives were tried first and rejected: an archive is shaped by the repository's
+GitHub's zip archives are not used: an archive is shaped by the repository's
 `.gitattributes` (files left out, line endings or text rewritten), so an id computed from one is
 not always git's id for the file.
 
-**A copy can be deleted at any time.** Delete its folder: search and `locate` still answer with
-repo, commit, path and blob id, `copy_held` turns false, and `read_file(allow_fetch=true)` fetches
-one file back. Requesting a version that is already indexed does not download its copy again.
+**The index does not depend on the copies.** With a copy's folder deleted, search and `locate` still
+answer with repo, commit, path and blob id; `copy_held` turns false and results lose their matching
+lines. `read_file(allow_fetch=true)` fetches one file back for as long as GitHub still supplies it,
+so a copy deleted by hand may be the last one there is. Requesting a version that is already indexed
+does not download its copy again.
 
-The copies are kept under 20 GB in total; the index is not counted and never trimmed. Over the
+The copies have a limit of 20 GB in total; the index is not counted and never trimmed. Over the
 limit, whole copies are removed: leftovers of unfinished downloads first, then the largest. Before a
 copy is removed, GitHub is asked for every version held from it, and if any is no longer supplied the
 copy stays. If nothing more can be removed, new versions wait and `status()` says so. The limit is
 applied between downloads, so one large download can pass it for a while.
 
-Nothing fetched is checked out or executed, and git runs with no user configuration, credentials
-or hooks.
+Nothing fetched is checked out or executed, and git runs with no user configuration, credential
+helper or hooks.
 
 ## Matching
 
 - Words are ANDed within a file, case and accents ignored, no stemming.
 - camelCase names match whole and in parts: `"one sided shift"` finds `oneSidedShift`.
-- A phrase or `NEAR` matches words as written, or the parts of one name, not a mix of the two.
-- Files over 256 KB are matched in 200-line parts, because a 50 MB file such as Metamath's `set.mm`
-  would otherwise match almost everything. All the words must fall in one part.
-- Searchable types: `.lean .agda .lagda .md .v .thy .mm .tex .txt .rst`. Other files are recorded and
-  can be located, not searched. Files over 60 MB or with binary content are recorded as such.
+- A phrase matches words as written, or the parts of one name, not a mix of the two. `NEAR` does not
+  mix them either, but among name parts it can reach from one name into the next.
+- Files over 256 KB are matched in 200-line parts, because a 50 MB file such as `set.mm`, the main
+  Metamath library, would otherwise match almost everything. All the words must fall in one part.
+- Searchable types: `.lean .agda .lagda .md .v .thy .mm .tex .txt .rst`. Files of these
+  types that are over 60 MB or have binary content are recorded with that reason and not searched.
+- Other file types can be located, not searched. Symbolic links and submodules are not recorded at all.
 
 ## What "not found" covers
 
-Every answer carries `searched`: versions, files searched, and files not searched with the reason.
+Every search answer carries `searched`: versions, files searched, and files not searched with the reason.
 On zero results it lists every `repo@commit`. An unknown repository or commit is a refusal, never an
 empty list, and `complete: false` means versions are still queued. It says nothing about any other
 repository or commit.
@@ -79,7 +98,7 @@ A version that was asked for and that GitHub did not supply is kept: `versions()
 - GitHub only, public repositories only.
 - GitHub also serves commits that exist only in a fork of the repository, so a full id is proof of
   the contents, not proof that the commit is on one of that repository's branches. A short id is
-  checked against the branches and tags.
+  checked against the branches and tags, unless it matches a version already held.
 - Indexing waits when less than 20 GB of disk is free; `status()` shows the request still queued.
 
 ## Configuration

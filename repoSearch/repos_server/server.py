@@ -73,10 +73,11 @@ NOT FOUND: quote `searched` with it. On zero results it lists every repo@commit 
 says nothing about other repositories or other commits. `complete: false` means versions are
 still being indexed.
 
-ONE FILE: read_file(repo, commit, path) for text; locate(...) gives every place and the blob id,
+ONE FILE: read_file(repo, commit, path) for text; locate(...) gives its places and the blob id,
 and still answers when the local copy has been deleted.
 
-Only add_versions changes anything. Nothing downloaded is ever executed.""",
+Only add_versions changes the index; read_file with allow_fetch=true may download that one file.
+Nothing downloaded is ever executed.""",
     host=HOST,
     port=int(os.environ.get("REPOSEARCH_PORT", "8018")),
 )
