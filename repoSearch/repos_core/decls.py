@@ -119,10 +119,10 @@ _OPEN, _CLOSE = "([{⦃⟨", ")]}⦄⟩"
 _BRACKETS = r"[(\[{⦃⟨]|[)\]}⦄⟩]|\b(?:let|have)\b|:=|"
 _NEXT = r"^[ \t]*(?:@\[|end|theorem|lemma|def|namespace|section|instance|structure|example)\b"
 _LEAN_STOP = re.compile(_BRACKETS + r"^[ \t]*\|(?=\s[^\n]*=>|[^|\n]*=>)|\bwhere\b|" + _NEXT, re.M)
-# These need no `:=`: a constructor, or the next line that is not indented, ends them.
+# These need no `:=`: the next line that is not indented ends them, or an inductive's constructor.
 _LEAN_OPEN_ENDED = {"axiom", "opaque", "structure", "class", "inductive"}
-_LEAN_STOP_BLANK = re.compile(_LEAN_STOP.pattern +
-                              r"|^[ \t]*\|(?!\|)|^(?=[^\s)\]}⦄⟩:])", re.M)
+_LEAN_STOP_BLANK = re.compile(_LEAN_STOP.pattern + r"|^(?=[^\s)\]}⦄⟩:])", re.M)
+_LEAN_STOP_INDUCTIVE = re.compile(_LEAN_STOP_BLANK.pattern + r"|^[ \t]*\|(?!\|)", re.M)
 # A statement cannot end on one of these, so ending there means the end was misjudged.
 _DANGLING = re.compile(r"(?:\s(?:→|->|↔|<->|[=∀∃∧∨¬≤≥<+*]|\\/|/\\)|[:,(\[{])$")
 _ROCQ_STOP = re.compile(_BRACKETS + r"\.(?=\s|\Z)")
@@ -285,6 +285,7 @@ def find(text: str, path: str, name: str = "", how: str = "contains", pattern=No
             end = starts[last] - 1
         else:
             stop = (_ROCQ_STOP if lang == "rocq" else
+                    _LEAN_STOP_INDUCTIVE if kind == "inductive" else
                     _LEAN_STOP_BLANK if kind in _LEAN_OPEN_ENDED else _LEAN_STOP)
             end, ended = _bracket_end(masked, at + len(declared), stop)
             end += ended == "."
