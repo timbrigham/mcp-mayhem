@@ -141,6 +141,10 @@ ordinary page of its PDF, with a `caution`, and `searched` counts it in `pdf_pag
 that has usable text of its own keeps it. If the PDF is replaced by another file, the old scan text is no
 longer used. The rules above on quoting, on running it again and on copyright hold here too.
 
+Of 626 such pages in 11 papers in English and German, 4 could not be read. On one paper in Persian the
+model failed on most pages and wrote nonsense on another, so look at the `.ocr.md` file before you rely on
+it for a script other than Latin, and delete the file if it is nonsense.
+
 ## Copies
 
 Each repository is a bare partial git clone under `copies/`. Adding a version fetches that commit's
