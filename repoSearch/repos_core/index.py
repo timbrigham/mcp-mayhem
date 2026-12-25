@@ -14,6 +14,7 @@ import re
 import shutil
 import sqlite3
 import threading
+import time
 import unicodedata
 from contextlib import closing
 from datetime import datetime, timezone
@@ -32,6 +33,8 @@ SPLIT_BYTES = 262_144
 SPLIT_LINES = 200
 COMMIT_BLOBS = 4000
 MIN_FREE_BYTES = 20_000_000_000
+MAX_COPY_BYTES = 20_000_000_000         # the git copies only, never the index (Tim, 2026-12-24)
+TRIM_RETRY_SECONDS = 3600
 MAX_LIMIT = 100
 MAX_READ_LINES = 2000
 MAX_READ_CHARS = 200_000
@@ -132,10 +135,15 @@ def best_lines(lines: list[str], first: int, words: list[str], n: int = 4) -> li
 
 
 class Index:
-    def __init__(self, db_path: Path, git: GitStore, min_free: int = MIN_FREE_BYTES):
+    def __init__(self, db_path: Path, git: GitStore, min_free: int = MIN_FREE_BYTES,
+                 max_copies: int = MAX_COPY_BYTES):
         self.db_path = Path(db_path)
         self.git = git
         self.min_free = min_free
+        self.max_copies = max_copies
+        self._trim_after = 0.0
+        for d in git.copies.glob("*.dropped"):      # a removal cut off by a restart
+            git._rmtree(d)
         self.wake = threading.Event()
         self._counts: dict = {}
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -197,8 +205,32 @@ class Index:
             if not worked:
                 self.wake.wait(30)
 
+    def _trim_copies(self) -> int:
+        """Bring the copies under their limit; returns the bytes still over it. Largest first, so
+        the fewest repositories lose their copy. One that upstream no longer supplies in full is
+        kept: it may be the last there is. The index is untouched, so every file stays findable."""
+        sizes = self.git.sizes()
+        over = sum(sizes.values()) - self.max_copies
+        if over <= 0 or time.monotonic() < self._trim_after:
+            return max(over, 0)
+        with closing(self._connect()) as c:
+            held: dict = {}
+            for repo, sha in c.execute("SELECT r.name, v.sha FROM versions v JOIN repos r ON "
+                                       "r.id=v.repo_id"):
+                held.setdefault(self.git.dir(repo), (repo, []))[1].append(sha)
+        # Leftovers of a download that never finished go first: no version depends on them.
+        for d in sorted(sizes, key=lambda d: (d in held, -sizes[d])):
+            if over <= 0:
+                break
+            if (d not in held or self.git.upstream_has(*held[d])) and self.git.drop(d):
+                over -= sizes[d]
+        if over > 0:                                # do not ask GitHub again every 30 seconds
+            self._trim_after = time.monotonic() + TRIM_RETRY_SECONDS
+        return max(over, 0)
+
     def run_one(self) -> bool:
         """Run the oldest queued request. False when there is nothing it can do now."""
+        over = self._trim_copies()
         with closing(self._connect()) as c:
             row = c.execute("SELECT id, repo, ref, label FROM requests WHERE state='queued' "
                             "ORDER BY id LIMIT 1").fetchone()
@@ -206,11 +238,13 @@ class Index:
                 return False
             rid, repo, ref, label = row
             free = shutil.disk_usage(self.db_path.parent).free
-            if free < self.min_free:
+            if free < self.min_free or over:
+                why = ("%.0f GB free on disk, needs %.0f" % (free / 1e9, self.min_free / 1e9)
+                       if not over else "copies are %.1f GB over their %.0f GB limit and none can "
+                       "safely be removed" % (over / 1e9, self.max_copies / 1e9))
                 with c:
                     c.execute("UPDATE requests SET error=?, error_type='unavailable' WHERE id=?",
-                              ("waiting: %.0f GB free on disk, needs %.0f"
-                               % (free / 1e9, self.min_free / 1e9), rid))
+                              ("waiting: " + why, rid))
                 return False
             with c:
                 c.execute("UPDATE requests SET state='running', error=NULL, error_type=NULL "
@@ -366,8 +400,9 @@ class Index:
         return rows[0]
 
     def _pending(self, c) -> list[dict]:
-        return [{"repo": r, "ref": f, "state": s} for r, f, s in c.execute(
-            "SELECT repo, ref, state FROM requests WHERE state IN ('queued','running') ORDER BY id")]
+        return [{"repo": r, "ref": f, "state": s, **({"note": e} if e else {})}
+                for r, f, s, e in c.execute(
+            "SELECT repo, ref, state, error FROM requests WHERE state IN ('queued','running') ORDER BY id")]
 
     def _searched(self, c, rows: list[tuple], path_glob: Optional[str], full: bool) -> dict:
         ids = ",".join(str(r[0]) for r in rows)
@@ -597,5 +632,7 @@ class Index:
                                   "d.repo=q.repo AND d.ref=q.ref AND d.id>q.id) ORDER BY id")]}
         return {**out, "index_path": str(self.db_path),
                 "index_bytes": self.db_path.stat().st_size, "copies_path": str(self.git.copies),
+                "copies_bytes": sum(self.git.sizes().values()),
+                "copies_max_bytes": self.max_copies,
                 "disk_free_bytes": shutil.disk_usage(self.db_path.parent).free,
                 "extensions": list(TEXT_EXT), "max_file_bytes": MAX_BYTES}

@@ -13,7 +13,10 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
+import stat
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Iterable, Iterator, Optional
 
@@ -74,6 +77,56 @@ class GitStore:
 
     def has_copy(self, repo: str) -> bool:
         return (self.dir(repo) / "HEAD").is_file()
+
+    def sizes(self) -> dict[Path, int]:
+        """Bytes on disk of each copy. A file git removes meanwhile counts as nothing."""
+        out = {}
+        for d in self.copies.glob("*.git"):
+            out[d] = 0
+            for root, _, names in os.walk(d):
+                for n in names:
+                    try:
+                        out[d] += os.stat(os.path.join(root, n)).st_size
+                    except OSError:
+                        pass
+        return out
+
+    def upstream_has(self, repo: str, shas: list[str]) -> bool:
+        """Whether upstream would supply every one of these commits again. Asked from an empty
+        clone: the real copy would answer from what it already holds."""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            empty = GitStore(Path(tmp), self.url_template, self.protocols)
+            try:
+                empty._init(repo)
+                empty._git(repo, "fetch", "-q", "--depth=1", "--no-tags", "--filter=tree:0",
+                           "--no-write-fetch-head", "origin", *shas, timeout=300)
+            except RepoError:
+                return False
+        return True
+
+    def drop(self, d: Path) -> bool:
+        """Delete one copy. Renamed first, so no reader meets a half-deleted one; False when a
+        reader has it open (Windows refuses the rename)."""
+        gone = d.with_suffix(".dropped")
+        try:
+            if d.exists():
+                self._rmtree(gone)
+                d.rename(gone)
+        except OSError:
+            return False
+        self._rmtree(gone)
+        return True
+
+    @staticmethod
+    def _rmtree(d: Path) -> None:
+        def force(fn, path, _):                  # git marks its object files read-only
+            try:
+                os.chmod(path, stat.S_IWRITE)
+                fn(path)
+            except OSError:
+                pass
+        if d.exists():
+            shutil.rmtree(d, onerror=force)
 
     def _init(self, repo: str) -> None:
         if self.has_copy(repo):

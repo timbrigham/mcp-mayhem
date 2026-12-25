@@ -35,7 +35,7 @@ from mcpcommon.calllog import serve as _serve_with_call_log  # noqa: E402
 from mcpcommon.iserror import install as _install_is_error, install_resource_classification  # noqa: E402
 
 from repos_core.gitstore import GitStore, RepoError  # noqa: E402
-from repos_core.index import Index  # noqa: E402
+from repos_core.index import Index, MAX_COPY_BYTES  # noqa: E402
 from repos_server.results import (AddResult, CompareResult, LocateResult, ReadResult,  # noqa: E402
                                   SearchResult, StatusResult, VersionsResult)
 
@@ -94,7 +94,9 @@ def index() -> Index:
     global _INDEX
     with _LOCK:
         if _INDEX is None:
-            _INDEX = Index(HOME / "index.sqlite3", GitStore(HOME / "copies"))
+            limit = float(os.environ.get("REPOSEARCH_MAX_COPIES_GB") or MAX_COPY_BYTES / 1e9)
+            _INDEX = Index(HOME / "index.sqlite3", GitStore(HOME / "copies"),
+                           max_copies=int(limit * 1e9))
         return _INDEX
 
 

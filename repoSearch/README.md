@@ -45,6 +45,12 @@ not always git's id for the file.
 repo, commit, path and blob id, `copy_held` turns false, and `read_file(allow_fetch=true)` fetches
 one file back. Requesting a version that is already indexed does not download its copy again.
 
+The copies are kept under 20 GB in total; the index is not counted and never trimmed. Over the
+limit, whole copies are removed: leftovers of unfinished downloads first, then the largest. Before a
+copy is removed, GitHub is asked for every version held from it, and if any is no longer supplied the
+copy stays. If nothing more can be removed, new versions wait and `status()` says so. The limit is
+applied between downloads, so one large download can pass it for a while.
+
 Nothing fetched is checked out or executed, and git runs with no user configuration, credentials
 or hooks.
 
@@ -81,4 +87,5 @@ A version that was asked for and that GitHub did not supply is kept: `versions()
 | Setting | Default | Purpose |
 |---|---|---|
 | `REPOSEARCH_HOME` | `~/repoSearch` | the index and `copies/`. Keep it out of `AppData`: a Microsoft Store Python has its writes there redirected |
+| `REPOSEARCH_MAX_COPIES_GB` | `20` | limit on the size of `copies/` |
 | `REPOSEARCH_HOST` / `REPOSEARCH_PORT` | `127.0.0.1` / `8018` | loopback only |

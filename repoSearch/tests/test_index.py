@@ -259,6 +259,73 @@ def test_low_disk_waits_and_says_so(world):
     assert ix.status()["requests"] == {"queued": 1}
 
 
+def second_repo(up, extra):
+    """acme/big: a copy of acme/lib's history plus one large file that does not compress."""
+    big = up.parent / "big"
+    shutil.copytree(up, big)
+    (big / "Big.txt").write_text("bigword " + os.urandom(extra).hex())
+    git(big, "add", "-A")
+    git(big, "commit", "-qm", "big")
+    return big, git(big, "rev-parse", "HEAD")
+
+
+def held(ix):
+    return {r: ix.git.has_copy(r) for r in ("acme/lib", "acme/big")}
+
+
+def test_over_the_limit_the_largest_copy_goes_and_the_index_stays(world):
+    ix, up, v1, _ = world
+    _, big = second_repo(up, 200_000)
+    add(ix, v1)
+    add(ix, big, repo="acme/big")
+    st = ix.status()
+    assert st["copies_bytes"] > 100_000 and st["copies_max_bytes"] == 20_000_000_000
+    assert ix.run_one() is False and held(ix) == {"acme/lib": True, "acme/big": True}
+    ix.max_copies = st["copies_bytes"] - 1
+    ix.run_one()
+    assert held(ix) == {"acme/lib": True, "acme/big": False}
+    assert ix.status()["copies_bytes"] <= ix.max_copies
+    hit = ix.search("bigword")["results"][0]
+    assert hit["copy_held"] is False and hit["places"][0]["commit"] == big
+    assert ix.read_file("acme/big", big, "Exp.lean", allow_fetch=True)["blob"]
+    assert not list(ix.git.copies.glob("*.dropped"))
+
+
+def test_a_copy_upstream_no_longer_supplies_is_kept_and_a_smaller_one_goes(world):
+    ix, up, v1, _ = world
+    big_dir, big = second_repo(up, 200_000)
+    add(ix, v1)
+    add(ix, big, repo="acme/big")
+    rmtree(big_dir)
+    ix.max_copies = ix.status()["copies_bytes"] - 1
+    ix.run_one()
+    assert held(ix) == {"acme/lib": False, "acme/big": True}
+
+
+def test_when_no_copy_can_go_new_versions_wait_and_say_why(world, monkeypatch):
+    ix, up, v1, v2 = world
+    add(ix, v1)
+    asked = []
+    monkeypatch.setattr(ix.git, "upstream_has", lambda *a: asked.append(a) or False)
+    ix.max_copies = 1
+    ix.add_versions([{"repo": "acme/lib", "ref": v2}])
+    assert ix.run_one() is False and ix.run_one() is False
+    assert held(ix)["acme/lib"] and len(asked) == 1             # not asked again every 30 s
+    st = ix.status()
+    assert st["requests"]["queued"] == 1 and "limit" in str(st["pending"])
+    ix.max_copies = 20_000_000_000
+    assert ix.run_one() is True and ix.status()["versions"] == 2
+
+
+def test_unfinished_leftovers_go_before_any_indexed_copy(world):
+    ix, up, v1, _ = world
+    add(ix, v1)
+    ix.git._init("acme/unfinished")
+    ix.max_copies = ix.status()["copies_bytes"] - 1
+    ix.run_one()
+    assert held(ix)["acme/lib"] and not ix.git.has_copy("acme/unfinished")
+
+
 def test_readers_work_while_a_version_is_added(world):
     ix, _, v1, v2 = world
     add(ix, v1)

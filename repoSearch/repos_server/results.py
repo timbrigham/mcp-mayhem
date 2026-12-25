@@ -75,6 +75,8 @@ class StatusResult(Result, total=False):
     index_path: str
     index_bytes: int
     copies_path: str
+    copies_bytes: int
+    copies_max_bytes: int
     disk_free_bytes: int
     extensions: list[str]
     max_file_bytes: int
