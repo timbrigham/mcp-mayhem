@@ -171,7 +171,9 @@ async def search_papers(query: str, within: Literal["page", "paper"] = "page",
     Each result: paper (path in its folder), file, sha256, page (position in the PDF),
     printed_page when the number was found on the page and fits its neighbours, and an excerpt.
     Text files and saved web pages have `part` and `lines` (200 a part; for a web page, lines of its
-    text, not of its source). `path_glob` is case-sensitive, and `*` crosses folders ('*cantor*').
+    text, not of its source). Book pages photographed and read by a model (a file named OCR.md) are
+    one result per printed page, naming its `photos`, with a `caution`: NEVER quote that text, it can
+    be wrong where it looks right; open the photo. There `page` is the position in that file. `path_glob` is case-sensitive, and `*` crosses folders ('*cantor*').
 
     `total` counts pages (or papers), `papers` distinct papers. A new file in the folder is found
     by the next search; `complete: false` means some file was not read. Words split at a line end

@@ -96,6 +96,25 @@ listed; it stays true when only single pages are unreadable, so read both.
 The extracted text of every paper is stored in `papers.sqlite3` in `REPOSEARCH_HOME`. If the papers are
 under copyright, keep that folder private.
 
+### Photographed pages
+
+    python -m repos_core.ocr <folder of photos> --title "Author, Title (year)"
+
+reads the `.jpg` and `.png` photos in one folder with the `glm-ocr` model, run by
+[Ollama](https://ollama.com/) on this computer, and writes the text to `OCR.md` in that folder. It
+needs Pillow. It is a separate command, so the server itself still never writes to a paper folder. It
+changes no other file, and leaves an `OCR.md` that it did not write alone. Run again, it reads only new
+or changed photos.
+
+The printed page comes from the photo's name (`p041_topic.jpg`), else from a table row
+`| file | page |` in the folder's `INDEX.md`, else it is the file name. All photos of one page make one
+result, which names them in `photos`.
+
+**Never quote this text.** In a trial on 12 phone photos, the prose from sharp ones was close to
+word-perfect. On blurred ones the model wrote plausible wrong words, and it also got formulas wrong in
+ways that look right, left sentences out without a mark, and mixed in lines of the facing page. Each
+result carries a `caution` saying so; the photo is what to read.
+
 ## Copies
 
 Each repository is a bare partial git clone under `copies/`. Adding a version fetches that commit's
@@ -173,7 +192,8 @@ A version that was asked for and that GitHub did not supply is kept: `versions()
 ## Limits
 
 - GitHub only, public repositories only.
-- Images and scanned pages are not read: there is no text recognition.
+- The server does not read images or scanned PDF pages itself. Photos of book pages can be read
+  beforehand: see [Photographed pages](#photographed-pages).
 - GitHub also serves commits that exist only in a fork of the repository, so a full id is proof of
   the contents, not proof that the commit is on one of that repository's branches. A short id is
   checked against the branches and tags, unless it matches a version already held; one that matches

@@ -28,11 +28,12 @@ from html.parser import HTMLParser
 from pathlib import Path
 from typing import Optional
 
+from repos_core import ocr
 from repos_core.gitstore import RepoError
 from repos_core.index import MAX_LIMIT, SPLIT_LINES, _now, fold, fts_query, names_of
 
 SCHEMA_VERSION = 1
-EXTRACT_VERSION = 1                     # raise it when extraction changes: everything is redone
+EXTRACT_VERSION = 2                     # raise it when extraction changes: everything is redone
 TEXT_EXT = (".txt", ".html", ".htm", ".md", ".lean", ".v", ".agda", ".lagda", ".tex")
 EXTENSIONS = (".pdf", *TEXT_EXT)
 RESCAN_SECONDS = 60
@@ -66,6 +67,9 @@ CREATE VIRTUAL TABLE IF NOT EXISTS whole USING fts5(
 _ODD_LETTER = re.compile("[\ufb00-\ufb06\U0001d400-\U0001d7ff]")
 _BREAK = re.compile(r"([^\W\d_])[-\u2010\u00ad][ \t]*\n[ \t]*(?=[^\W\d_])")
 _LONG_WORD = re.compile(r"[^\W\d_]{3,}")
+_PHOTO = re.compile(r"^\[photo: (.+)\]$", re.M)
+PHOTO_CAUTION = ("read from a photo by a model: words, formulas and page numbers can be wrong or "
+                 "missing where the text looks right, so check the photo")
 _EDGE_NUMBER = re.compile(r"(?<![\w.])\d{1,4}(?![\w.])")
 
 
@@ -323,6 +327,11 @@ class Papers:
                 text = data.decode("utf-8-sig", "replace")
                 if path.lower().endswith((".html", ".htm")):
                     text = html_text(text)
+                if text.startswith(ocr.MARK):
+                    got = ocr.pages_of(text)
+                    out.update(kind="photos", pages=[clean(t) for _, t in got],
+                               labels=[k for k, _ in got])
+                    return out
                 lines = text.replace("\r\n", "\n").split("\n")
                 pages = ["\n".join(lines[k:k + SPLIT_LINES])
                          for k in range(0, len(lines), SPLIT_LINES)]
@@ -346,7 +355,8 @@ class Papers:
                                 row and row[0], d["sha"], d["kind"], d["bytes"], len(d["pages"]),
                                 d["error"], "v%d %s" % (EXTRACT_VERSION, self.pdftotext if pdf else
                                                         "text"), _now())).lastrowid
-            nums = printed_numbers(d["pages"]) if pdf else [None] * len(d["pages"])
+            nums = (printed_numbers(d["pages"]) if pdf else
+                    d.get("labels") or [None] * len(d["pages"]))
             texts, alts = [], [Path(d["path"]).stem]
             for n, (raw, num) in enumerate(zip(d["pages"], nums), 1):
                 text = join_lines(raw)
@@ -464,6 +474,8 @@ class Papers:
     def _searched(self, c, path_glob: Optional[str], full: bool) -> dict:
         docs, files = c.execute("SELECT (SELECT count(*) FROM sel), (SELECT count(*) FROM files f "
                                 "JOIN sel ON sel.id=f.doc_id)").fetchone()
+        photos = c.execute("SELECT count(*) FROM units u JOIN sel ON sel.id=u.doc_id JOIN docs d "
+                           "ON d.id=u.doc_id WHERE d.kind='photos'").fetchone()[0]
         flags = dict(c.execute("SELECT coalesce(u.flag, ''), count(*) FROM units u JOIN sel ON "
                                "sel.id=u.doc_id JOIN docs d ON d.id=u.doc_id WHERE d.kind='pdf' "
                                "GROUP BY 1"))
@@ -475,7 +487,7 @@ class Papers:
         failed = self._failed(c, path_glob)
         out = {"folders": [n for n, _ in self.roots], "papers": docs - len(
                    {f["sha256"] for f in failed if f["sha256"]}), "files": files,
-               "pdf_pages": sum(flags.values()),
+               "pdf_pages": sum(flags.values()), "photographed_pages": photos,
                "pdf_pages_unreadable": {k: v for k, v in flags.items() if k},
                "papers_not_read": failed, "file_types_not_searched": other,
                "extensions": list(EXTENSIONS), "checked_at": self._checked,
@@ -519,14 +531,17 @@ class Papers:
         sha, kind, units = c.execute("SELECT sha, kind, units FROM docs WHERE id=?",
                                      (doc,)).fetchone()
         out = {"paper": at[0][1], "folder": at[0][0], "file": str(folders[at[0][0]] / at[0][1]),
-               "sha256": sha, "pages_total" if kind == "pdf" else "parts_total": units}
+               "sha256": sha, "parts_total" if kind == "text" else "pages_total": units}
         if len(at) > 1:
             out["same_bytes_at"] = [p for _, p in at[1:]]
         return out
 
     @staticmethod
-    def _page(kind: str, n: int, printed: Optional[str], flag: Optional[str]) -> dict:
-        if kind != "pdf":
+    def _page(kind: str, n: int, printed: Optional[str], flag: Optional[str], text: str) -> dict:
+        if kind == "photos":
+            return {"page": n, "printed_page": printed, "photos": _PHOTO.findall(text),
+                    "caution": PHOTO_CAUTION}
+        if kind == "text":
             return {"part": n, "lines": "%d-%d" % ((n - 1) * SPLIT_LINES + 1, n * SPLIT_LINES)}
         out: dict = {"page": n}
         if printed:
@@ -573,7 +588,7 @@ class Papers:
                     kind, n, printed, flag, text = c.execute(
                         "SELECT d.kind, u.n, u.printed, u.flag, w.text FROM units u JOIN docs d ON "
                         "d.id=u.doc_id JOIN words w ON w.rowid=u.id WHERE u.id=?", (unit,)).fetchone()
-                    r.update(self._page(kind, n, printed, flag), excerpt=excerpt(text, query, words))
+                    r.update(self._page(kind, n, printed, flag, text), excerpt=excerpt(text, query, words))
                 results.append(r)
             searched = self._searched(c, path_glob, full=total == 0)
         return {"query": query, "within": within, "total": total, "papers": papers,
@@ -591,7 +606,7 @@ class Papers:
                 "(SELECT min(id) FROM units WHERE doc_id=?) AND (SELECT max(id) FROM units WHERE "
                 "doc_id=?) ORDER BY w.rank LIMIT 3", (m, doc, doc)).fetchall()
             if rows:
-                return [{**self._page(*r[:4]), "excerpt": excerpt(r[4], query, words)} for r in rows]
+                return [{**self._page(*r), "excerpt": excerpt(r[4], query, words)} for r in rows]
         return []                                   # matched on the file name alone
 
     def papers(self, path_glob: Optional[str] = None, unreadable_only: bool = False,
@@ -644,7 +659,7 @@ class Papers:
                 raise RepoError("%s could not be read: %s" % (paper, error),
                                 "a paper that status() does not list as not read", "unavailable")
             if page > units:
-                raise RepoError("%s has %d %s" % (paper, units, "pages" if kind == "pdf" else "parts"),
+                raise RepoError("%s has %d %s" % (paper, units, "parts" if kind == "text" else "pages"),
                                 "page is 1 to %d" % units, "validation")
             rows = c.execute("SELECT d.kind, u.n, u.printed, u.flag, w.text FROM units u JOIN docs d "
                              "ON d.id=u.doc_id JOIN words w ON w.rowid=u.id WHERE u.doc_id=? AND "
@@ -653,7 +668,7 @@ class Papers:
             head = self._paper(c, doc)
         return {**head, "text_is": "extracted by program: formulas and layout may be wrong, so "
                 "check the page itself before quoting",
-                "content": [{**self._page(*r[:4]), "text": r[4]} for r in rows]}
+                "content": [{**self._page(*r), "text": r[4]} for r in rows]}
 
     def status(self) -> dict:
         with closing(self._connect()) as c:

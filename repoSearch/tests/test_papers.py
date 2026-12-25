@@ -302,3 +302,37 @@ def test_a_real_pdf_with_the_real_program(tmp_path):
     assert [x["page"] for x in r["results"]] == [2] and len(r["results"][0]["same_bytes_at"]) == 3
     assert [f["paper"] for f in r["searched"]["papers_not_read"]] == ["broken.pdf"]
     assert not list((tmp_path / "papers-work").glob("*"))
+
+
+def _photos(lib, **texts):
+    from repos_core import ocr
+    names = {"p041_a": "41", "p041_a_retake": "41", "p009": "9", "contents_ix": "contents ix"}
+    p = lib.folder / "book_scans" / "OCR.md"
+    p.parent.mkdir(exist_ok=True)
+    p.write_bytes(ocr.render("Book", [
+        {"page": names[k], "file": k + ".jpg", "sha256": "0" * 64, "model": "m@1", "text": t}
+        for k, t in texts.items()]).encode())
+
+
+def test_photographed_pages_are_one_result_per_page_with_all_its_photos(lib):
+    _photos(lib, contents_ix="list", p009="nine", p041_a="used to manipulate the result" + "\nx" * 300,
+            p041_a_retake="used to duplicate the result")
+    lib.put("a.pdf", "other" + FILL)
+    ix = lib.open()
+    for q in ('"duplicate the result"', '"manipulate the result"', '"the result"'):
+        r = ix.search(q)
+        assert _hits(r) == [("book_scans/OCR.md", 3)] and r["results"][0]["printed_page"] == "41"
+        assert r["results"][0]["photos"] == ["p041_a.jpg", "p041_a_retake.jpg"]
+        assert "check the photo" in r["results"][0]["caution"]
+    assert r["searched"]["photographed_pages"] == 3 and r["searched"]["pdf_pages"] == 1
+    got = ix.read("book_scans/OCR.md", 1, pages=3)
+    assert [x["printed_page"] for x in got["content"]] == ["contents ix", "9", "41"]
+    assert got["pages_total"] == 3
+    best = ix.search("nine list", within="paper")["results"][0]["best_pages"]
+    assert {b["printed_page"] for b in best} == {"9", "contents ix"}
+    assert "caution" not in ix.search("other")["results"][0]
+
+
+def test_an_ordinary_markdown_file_is_still_read_in_parts(lib):
+    (lib.folder / "OCR.md").write_text("notes\nneedle", encoding="utf-8")
+    assert lib.open().search("needle")["results"][0]["lines"] == "1-200"
