@@ -154,7 +154,8 @@ async def find_declaration(name: Optional[str] = None,
     """Theorems, definitions and other named declarations in Lean, Rocq, Agda and Metamath, each
     with its whole statement. Give `name`, `words`, or both.
 
-    `name` is case-sensitive; `bar` also finds a declaration written `Foo.bar`, and `Foo.bar` finds `bar` inside `namespace Foo`. match='suffix'
+    `name` is case-sensitive; `bar` also finds a declaration written `Foo.bar`, and `Foo.bar` finds `bar` inside
+    `namespace Foo` (not in Metamath). match='suffix'
     ('_iff_mp') and 'contains' test the written name, but only in files where that part starts a
     word or camelCase part somewhere, so a part from mid-word can be missed. `words` is a search()
     query used to narrow a common name; in a file over 256 KB the words and the name must stand in
@@ -167,8 +168,9 @@ async def find_declaration(name: Optional[str] = None,
     enclosing `variable`, `Context` or module-parameter text AS WRITTEN, not resolved, so check
     whether the statement uses it. Metamath gives `hypotheses` ($e) and `distinct` ($d), looking
     back at most 200,000 characters. A definition comes without its body, a structure without its
-    fields. statement_complete is false when no proper end was found, when the text stops on an
-    operator, or when it was cut at 200 lines or 20,000 characters.
+    fields. statement_complete is false when nothing recognized as an end was found, when the text
+    stops on a common operator, or when it was cut at 200 lines or 20,000 characters. True is no
+    guarantee: an end can be misjudged, so check the source before quoting.
 
     `total` is exact when `complete` is true. Found by pattern, not by a compiler: declarations
     made by macros, unusual keywords or notation are missed. Commented-out ones are skipped.

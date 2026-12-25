@@ -209,10 +209,12 @@ class Index:
         return {"queued": out, "note": "runs in the background; status() lists each outcome"}
 
     def count_ahead(self) -> None:
-        """Count each version's files once, by type, so no search has to. Also brings those parts
-        of the index into memory: the first search after a restart took 10 s (2026-12-24)."""
-        kinds = " ".join("WHEN f.path GLOB '*%s' THEN '%s'" % (e, e) for e in
-                         sorted({*TEXT_EXT, *decls.EXTENSIONS}, key=len, reverse=True))
+        """Count each version's files once, by type, for searches without a path_glob or with a
+        plain `*.ext`. Also brings those parts of the index into memory."""
+        exts = sorted({*TEXT_EXT, *decls.EXTENSIONS}, key=len, reverse=True)
+        # `X.MD` is searchable but `*.md` does not match it: marked, so only the first counts it.
+        kinds = " ".join(["WHEN f.path GLOB '*%s' THEN '%s'" % (e, e) for e in exts] +
+                         ["WHEN lower(f.path) GLOB '*%s' THEN '%s~'" % (e, e) for e in exts])
         with closing(self._connect()) as c:
             for (vid,) in c.execute("SELECT id FROM versions WHERE state='indexed'").fetchall():
                 if vid not in self._tally:
@@ -436,8 +438,8 @@ class Index:
 
     def _searched(self, c, rows: list[tuple], path_glob: Optional[str], full: bool,
                   only: Optional[tuple] = None) -> dict:
-        ids = ",".join(str(r[0]) for r in rows)
         """What was searched. `only`: the tool reads just these file types, so count just those."""
+        ids = ",".join(str(r[0]) for r in rows)
         glob, args = (" AND f.path GLOB ?", [path_glob]) if path_glob else ("", [])
         # Counting millions of file rows takes seconds, so it is remembered until the index moves.
         # Any newly searchable contents add a unit, and any new version adds a version.
@@ -452,13 +454,13 @@ class Index:
                 for (e, state), n in t.items():
                     if ext and not e.endswith(ext):
                         continue
-                    if only and not e.endswith(only):
+                    if only and not e.rstrip("~").endswith(only):
                         state = "other_type"
                     if n:
                         by[state] = by.get(state, 0) + n
         if by is None:
             state = "b.state" if not only else "CASE WHEN %s THEN b.state ELSE 'other_type' END" % (
-                " OR ".join("f.path GLOB '*%s'" % e for e in only))
+                " OR ".join("lower(f.path) GLOB '*%s'" % e for e in only))
             by = dict(c.execute("SELECT %s, count(*) FROM files f JOIN blobs b ON b.id=f.blob_id "
                                 "WHERE f.version_id IN (%s)%s GROUP BY 1" % (state, ids, glob), args))
             if len(self._counts) > 200:
@@ -527,7 +529,7 @@ class Index:
         if not 0 <= limit <= MAX_LIMIT or offset < 0:
             raise RepoError("limit %d, offset %d" % (limit, offset),
                             "limit is 0 to %d and offset is 0 or more" % MAX_LIMIT)
-        glob = " AND (%s)" % " OR ".join("f.path GLOB '*%s'" % e for e in only or TEXT_EXT)
+        glob = " AND (%s)" % " OR ".join("lower(f.path) GLOB '*%s'" % e for e in only or TEXT_EXT)
         args = []
         if path_glob:
             glob, args = glob + " AND f.path GLOB ?", [path_glob]
@@ -551,7 +553,7 @@ class Index:
             searched = self._searched(c, rows, path_glob, full=False, only=only)
         todo = [[k, f[0], f[4], [str(self.git.dir(r)) for r in json.loads(f[6]) if
                                  self.git.has_copy(r)]] for k, f in enumerate(files)]
-        # Dealt out in turn: neighbours are alike in size, so the processes finish together.
+        # Dealt out in turn, so that each process gets a similar mix.
         parts = [p for p in (todo[k::SCAN_PROCESSES] for k in range(SCAN_PROCESSES)) if p]
         got: dict = {}
         if parts:

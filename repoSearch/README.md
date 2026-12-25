@@ -97,8 +97,10 @@ For Metamath it returns the `$e` hypotheses and `$d` conditions in force, lookin
 characters. A definition comes without its body and a structure without its fields.
 
 It works by pattern, not by compiling. Declarations made by macros, custom notation or unusual keywords
-are missed, and an end can be misjudged. `statement_complete` is false when no proper end was found, when
-the text stops on an operator, or when the statement was cut at 200 lines or 20,000 characters.
+are missed, and an end can be misjudged without a sign of it, so check a statement at its source before
+quoting it. `statement_complete` is false when nothing recognized as an end was found, when the text
+stops on `→`, `=` or another common operator, or when the statement was cut at 200 lines or 20,000
+characters.
 
 - `match` is `exact`, `prefix`, `suffix` or `contains`. The last two test the written name, but only in
   files where that part starts a word or a camelCase part somewhere.
@@ -114,10 +116,10 @@ the text stops on an operator, or when the statement was cut at 200 lines or 20,
 
 Every search answer, from `search`, `find_declaration` and `search_lines`, carries `searched`: versions,
 files searched, and files not searched with the reason (for `find_declaration`, only files in its four
-languages count as searched). On zero results it lists every `repo@commit`. An unknown repository or commit is a refusal, never an
-empty list, and `complete: false` means versions are still queued or, from the two file-reading tools,
-that a file was not read. It says nothing about any other
-repository or commit.
+languages count as searched). On zero results it lists every `repo@commit`. An unknown repository or
+commit is a refusal, never an empty list, and `complete: false` means versions are still queued or, from
+the two file-reading tools, that a file was not read. It says nothing about any other repository or
+commit.
 
 A version that was asked for and that GitHub did not supply is kept: `versions()` lists it under
 `unavailable` with the date and reason, and `locate` or `read_file` on it says so.

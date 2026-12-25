@@ -1,7 +1,7 @@
 """Find declarations by name in Lean, Rocq, Agda and Metamath source, with the whole statement.
 
-Pattern-based, not a parser: it knows how each language starts a declaration and where its
-statement ends, and it ignores comments. Assumptions declared outside the statement (Lean `variable`,
+Pattern-based, not a parser: it recognizes the common ways to start a declaration and looks for the
+end of its statement, which it can misjudge. Commented-out declarations are skipped. Assumptions declared outside the statement (Lean `variable`,
 Rocq `Context`, Agda module parameters) are listed as written, never resolved.
 Imported by scan.py, which runs as a bare script: keep this free of package imports.
 """
@@ -30,7 +30,8 @@ def name_matches(declared: str, name: str, how: str) -> bool:
     parts = declared.split(".")
     tails = [".".join(parts[i:]) for i in range(len(parts))]
     if how == "exact":
-        # `Foo.bar` may be `bar` inside `namespace Foo`: find() then checks the namespace.
+        # `Foo.bar` may be `bar` inside `namespace Foo`: find() then checks the namespace
+        # (Metamath has none, so there the label must be equal).
         return name in tails or name.endswith("." + declared)
     if how == "prefix":
         return any(t.startswith(name) for t in tails)
@@ -50,8 +51,7 @@ def mask(text: str, lang: str) -> str:
     """The text with comments and strings blanked, every offset and line unchanged."""
     token, opener, closer = {"lean": (_LEAN_TOKEN, "/-", "-/"), "rocq": (_ROCQ_TOKEN, "(*", "*)"),
                              "agda": (_AGDA_TOKEN, "{-", "-}")}[lang]
-    # Inside a comment only its marks count. Looking for strings there too rescanned the text at
-    # every quotation mark: 2.7 s for 400 files instead of 1.2 (measured 2026-12-24).
+    # Inside a comment only its marks count: a quotation mark there opens no string.
     marks = re.compile(re.escape(opener) + "|" + re.escape(closer))
     out, at, i, depth, start = [], 0, 0, 0, 0
     while True:
@@ -118,7 +118,7 @@ def _bracket_end(masked: str, i: int, stop: "re.Pattern") -> tuple[int, str]:
 _OPEN, _CLOSE = "([{⦃⟨", ")]}⦄⟩"
 _BRACKETS = r"[(\[{⦃⟨]|[)\]}⦄⟩]|\b(?:let|have)\b|:=|"
 _NEXT = r"^[ \t]*(?:@\[|end|theorem|lemma|def|namespace|section|instance|structure|example)\b"
-_LEAN_STOP = re.compile(_BRACKETS + r"^[ \t]*\|(?=[^\n]*=>)|\bwhere\b|" + _NEXT, re.M)
+_LEAN_STOP = re.compile(_BRACKETS + r"^[ \t]*\|(?=\s[^\n]*=>|[^|\n]*=>)|\bwhere\b|" + _NEXT, re.M)
 # These need no `:=`: a constructor, or the next line that is not indented, ends them.
 _LEAN_OPEN_ENDED = {"axiom", "opaque", "structure", "class", "inductive"}
 _LEAN_STOP_BLANK = re.compile(_LEAN_STOP.pattern +
@@ -156,7 +156,7 @@ def _above(lines: list[str], first: int, lang: str) -> tuple[int, str]:
 def _agda_code(text: str, path: str) -> str:
     """Literate Agda with the prose blanked, so a sentence such as `Note : ...` is no signature."""
     p = path.lower()
-    fence = (r"\\begin\{code\}.*?\\end\{code\}" if p.endswith(".lagda") else
+    fence = (r"\\begin\{code\}.*?\\end\{code\}" if p.endswith((".lagda", ".lagda.tex")) else
              r"^```[^\n]*\n.*?^```" if p.endswith(".lagda.md") else None)
     if not fence:
         return text
@@ -190,7 +190,7 @@ def _heads(masked: str, lang: str):
 _ROCQ_SENTENCE = re.compile(r"\.(?=\s|\Z)")
 _ROCQ_START = re.compile(r"(Section|Module(?:\s+Type)?)\s+(?!Import\b|Export\b)([\w']+)(?!.*:=)", re.S)
 _ROCQ_ASSUME = re.compile(r"(?:#\[[^\]]*\]\s*)?(?:Context|Variables?|Hypothes[ie]s)\b")
-_LEAN_START = re.compile(r"\s*(?:noncomputable\s+)?(namespace|section|mutual)\b[ \t]*(\S*)")
+_LEAN_START = re.compile(r"\s*(?:@\[expose\]\s*|(?:public|noncomputable)\s+)*(namespace|section|mutual)\b[ \t]*(\S*)")
 _LEAN_ASSUME = re.compile(r"\s*(?:variable|universe)\b")
 _AGDA_MODULE = re.compile(r"([ \t]*)module\s+(\S+)")
 
@@ -325,7 +325,7 @@ def _metamath(text: str, name: str, how: str, pattern) -> list[dict]:
     for m in re.finditer(r"\$[ap]\s", text):
         before = text[max(0, m.start() - 400):m.start()]
         label = (before.split() or [""])[-1]
-        if not name_matches(label, name, how):
+        if not name_matches(label, name, how) or (how == "exact" and label != name):
             continue
         if text.rfind("$(", 0, m.start()) > text.rfind("$)", 0, m.start()):
             continue                                            # inside a comment

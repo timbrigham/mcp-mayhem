@@ -117,6 +117,9 @@ theorem last : B := y
 """
     say = {d["name"]: d for d in decls.find(t, "a.lean")}
     assert say["absx"]["statement"].endswith("|x| ≤ 1") and say["f"]["statement"].endswith("Nat → Nat")
+    t2 = "theorem g : A ∧\n  |g x| = (fun y => y) x := foo\ndef h : N → N\n  |0 => 1\n  | x => x\n"
+    assert decls.find(t2, "a.lean")[0]["statement"].endswith("(fun y => y) x")
+    assert decls.find(t2, "a.lean")[1]["statement"] == "def h : N → N"
     assert say["long"]["statement"].split() == "axiom long : A ∧ B".split()
     assert say["next"]["statement"] == "axiom next : C" and "inl" in say
     assert [n for n, d in say.items() if not d["statement_complete"]] == ["broken"]
@@ -127,6 +130,8 @@ theorem last : B := y
 def test_a_full_name_finds_a_declaration_inside_its_namespace():
     assert one(LEAN, "a.lean", "Foo.bar_iff_lem")["line"] == 11
     assert decls.find(LEAN, "a.lean", "Other.bar_iff_lem", "exact") == []
+    p = "namespace N\n@[expose] public section\ntheorem a : P := x\nend\ntheorem b : P := x\n"
+    assert one(p, "a.lean", "N.b") and one(p, "a.lean", "a")["namespace"] == "N"
     t = "namespace N\nsection S\ntheorem a : P := x\nend S\nend N\n"
     assert one(t, "a.lean", "a")["namespace"] == "N"              # a section qualifies nothing
     assert one(t, "a.lean", "N.a") and not decls.find(t, "a.lean", "S.a", "exact")
@@ -137,6 +142,7 @@ def test_agda_blank_lines_and_unfinished_signatures():
     assert one(t, "a.agda", "foo")["statement"].endswith("→ B")
     assert one(t, "a.agda", "bad")["statement_complete"] is False
     assert one(AGDA, "a.lagda.tex", "WEM-gives-𝟚")["line"] == 8
+    assert decls.find(AGDA, "a.lagda.tex", "Prose", "exact") == []
 
 
 def test_rocq():
@@ -163,7 +169,7 @@ def test_metamath():
     assert d["hypotheses"] == ["outer.e |- ch", "one.1 |- ph"] and d["distinct"] == ["x y"]
     two = one(MM, "a.mm", "ax-two")
     assert two["kind"].startswith("axiom") and two["line"] == 10 and two["end_line"] == 11
-    assert decls.find(MM, "a.mm", "hid", "exact") == []
+    assert decls.find(MM, "a.mm", "hid", "exact") == decls.find(MM, "a.mm", "Nat.wexone", "exact") == []
 
 
 @pytest.fixture()
@@ -210,6 +216,21 @@ def test_line_counts_add_up_and_paging_is_exact(lib):
     assert len(set(seen)) == r["total"] == 6
     none = lib.search_lines("theorem", "nothing like this")
     assert none["total"] == 0 and none["files_without_match"] == 3 and none["complete"]
+
+
+def test_an_upper_case_extension_is_read_and_counted(lib, world):                # noqa: F811
+    up = world[1]
+    (up / "BIG.MD").write_bytes(b"zebra line\n")
+    git(up, "add", "-A")
+    git(up, "commit", "-qm", "upper")
+    add(lib, "main")
+    for _ in range(2):                              # counted by the query, then ahead of it
+        assert lib.search_lines("zebra", "zebra")["total"] == lib.search("zebra")["total"] == 1
+        plain = lib.search("zebra", path_glob="*.md")["searched"]["files_searched"]
+        lib._counts.clear()
+        lib._tally.clear()
+        lib.count_ahead()
+        assert lib.search("zebra", path_glob="*.md")["searched"]["files_searched"] == plain
 
 
 def test_unread_files_are_counted_never_passed_over(lib):
