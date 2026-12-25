@@ -173,3 +173,75 @@ def test_an_unfinished_answer_is_a_failure_not_a_page(monkeypatch):
     answers += [{"response": "x", "done_reason": "length"}] * 2 + [
         {"response": "top", "done_reason": "stop"}, {"response": "bottom", "done_reason": "stop"}]
     assert ocr.read_photo(buf.getvalue()) == "top\n\nbottom"
+
+
+@pytest.fixture
+def scan(tmp_path):
+    (tmp_path / "s.pdf").write_bytes(b"%PDF one")
+    calls = []
+
+    def go(model="m@1", read=lambda d: "text " + d.decode(), pages=(1, 3)):
+        def reader(data):
+            calls.append(data)
+            return read(data)
+        return ocr.run_pdf(tmp_path / "s.pdf", reader, model, lambda d: list(pages),
+                           lambda d, n: b"%d" % n)
+    return tmp_path, calls, go
+
+
+def _pages(folder):
+    return {s["page"]: (s["model"], s["text"])
+            for s in parse((folder / "s.ocr.md").read_text(encoding="utf-8"))}
+
+
+def test_a_pdf_gets_its_unreadable_pages_read_once(scan):
+    folder, calls, go = scan
+    assert go() == [] and calls == [b"1", b"3"]
+    assert _pages(folder) == {1: ("m@1", "text 1"), 3: ("m@1", "text 3")}
+    assert go() == [] and len(calls) == 2
+    assert sorted(p.name for p in folder.iterdir()) == ["s.ocr.md", "s.pdf"]
+    text = (folder / "s.ocr.md").read_text(encoding="utf-8")
+    sha = parse(text)[0]["sha256"]
+    assert ocr.pdf_texts(text, sha) == {1: "text 1", 3: "text 3"} and ocr.pdf_texts(text, "0") == {}
+
+
+def test_a_new_model_that_stops_or_fails_keeps_the_pages_of_the_old_one(scan):
+    folder, calls, go = scan
+    go()
+
+    def read(data):
+        if data == b"3":
+            raise RuntimeError("no")
+        return "better"
+    assert go("m@2", read) == ["s.pdf p. 3: no"]
+    assert _pages(folder) == {1: ("m@2", "better"), 3: ("m@1", "text 3")}
+
+
+def test_a_page_that_fails_is_kept_as_not_read_and_tried_again(scan):
+    folder, calls, go = scan
+
+    def read(data):
+        raise RuntimeError("no")
+    assert len(go(read=read)) == 2
+    text = (folder / "s.ocr.md").read_text(encoding="utf-8")
+    assert [s["not_read"] for s in parse(text)] == ["no", "no"]
+    assert ocr.pdf_texts(text, parse(text)[0]["sha256"]) == {}
+    assert go() == [] and len(calls) == 4
+
+
+def test_a_replaced_pdf_does_not_keep_the_old_pages(scan):
+    folder, calls, go = scan
+    go()
+    (folder / "s.pdf").write_bytes(b"%PDF two")
+    go(pages=(2,))
+    assert list(_pages(folder)) == [2]
+
+
+def test_a_pdf_with_text_gets_no_file_and_a_foreign_file_is_left_alone(scan):
+    folder, calls, go = scan
+    go(pages=())
+    assert not (folder / "s.ocr.md").exists()
+    (folder / "s.ocr.md").write_text("mine", encoding="utf-8")
+    with pytest.raises(SystemExit):
+        go()
+    assert (folder / "s.ocr.md").read_text(encoding="utf-8") == "mine" and not calls

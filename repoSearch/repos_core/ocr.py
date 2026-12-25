@@ -1,8 +1,11 @@
-"""Read photos of book pages with a local model and save the text as one Markdown file.
+"""Read photos of book pages, or scanned PDF pages, with a local model and save the text as Markdown.
 
     python -m repos_core.ocr <folder with .jpg/.png photos> --title "Author, Title (year)"
+    python -m repos_core.ocr <scan.pdf> [more.pdf ...]
 
-Writes OCR.md in that folder and changes none of your other files. Needs Pillow, and Ollama running on this host
+Writes OCR.md in that folder, or scan.ocr.md beside scan.pdf, and changes none of your other files.
+Of a PDF only the pages without usable text are read; pdftotext and pdftoppm (Poppler) find and draw
+them. Needs Pillow, and Ollama running on this host
 with the glm-ocr model. The paper index picks the file up like any other and gives results by page.
 Run it again after adding photos: it reads the new and changed ones (each section carries the SHA-256
 of its photo) and those it could not read before. After an update of the model it reads every photo.
@@ -22,6 +25,8 @@ import io
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import urllib.request
 from datetime import datetime, timezone
@@ -29,6 +34,8 @@ from pathlib import Path
 
 MARK = "<!-- page-photos v1 -->"
 NAME = "OCR.md"
+PDF_MARK = "<!-- pdf-pages v1 -->"
+PDF_SUFFIX = ".ocr.md"
 MODEL = "glm-ocr"
 HOST = "http://127.0.0.1:11434"
 PHOTO_EXT = (".jpg", ".jpeg", ".png")
@@ -41,7 +48,7 @@ SIDE = 2000
 # A repetition penalty also ends the loop, but it scrambles the wording.
 TRIES = ((SIDE, [(0, 1)]), (1600, [(0, 1)]), (SIDE, [(0, .56), (.46, 1)]))
 MAX_TOKENS = 6000
-_SECTION = re.compile(r"^<!-- photo (\{.*\}) -->$", re.M)
+_SECTION = re.compile(r"^<!-- (?:photo|page) (\{.*\}) -->$", re.M)
 
 
 def page_labels(names: list[str], index_md: str = "") -> dict[str, str]:
@@ -187,13 +194,102 @@ def run(folder: Path, title: str, reader=read_photo, model: str | None = None) -
     return failed
 
 
+def pdf_texts(text: str, sha: str) -> dict[int, str]:
+    """{page: text} from a .ocr.md, for the PDF with these exact bytes; {} when it is of another."""
+    if not text.startswith(PDF_MARK):
+        return {}
+    return {s["page"]: s["text"] for s in parse(text) if s["sha256"] == sha and "not_read" not in s}
+
+
+def render_pdf(name: str, sections: list[dict]) -> str:
+    out = [PDF_MARK, "# %s: text read from page images by a program" % name, "",
+           "For finding a page, not for quoting: words and formulas can be wrong or missing even where",
+           "the text reads well. Check the page itself. `page` is the position in the PDF.", ""]
+    for s in sections:
+        head = {k: s[k] for k in ("page", "sha256", "model", "not_read") if k in s}
+        out += ["<!-- page %s -->" % json.dumps(head, ensure_ascii=False),
+                s["text"].replace("<!--", "<! --"), ""]
+    return "\n".join(out)
+
+
+def _poppler(tool: str) -> str:
+    """The one beside the pdftotext that papers.json names, else the first on the path."""
+    home = Path(os.environ.get("REPOSEARCH_HOME") or Path.home() / "repoSearch")
+    try:
+        named = json.loads((home / "papers.json").read_text(encoding="utf-8-sig")).get("pdftotext")
+    except (OSError, ValueError, AttributeError):
+        named = None
+    exe = (named and shutil.which(tool, path=str(Path(named).parent))) or shutil.which(tool)
+    if not exe:
+        raise SystemExit("%s was not found: install Poppler" % tool)
+    return exe
+
+
+def _pipe(args: list[str], data: bytes) -> bytes:
+    r = subprocess.run(args, input=data, capture_output=True, timeout=300)
+    if r.returncode or not r.stdout:
+        raise RuntimeError("%s failed (exit %d): %s" % (
+            Path(args[0]).stem, r.returncode, r.stderr.decode("utf-8", "replace").strip()[:200]))
+    return r.stdout
+
+
+def pages_without_text(data: bytes) -> list[int]:
+    from repos_core.papers import page_flag         # papers imports this module
+    text = _pipe([_poppler("pdftotext"), "-enc", "UTF-8", "-eol", "unix", "-", "-"], data)
+    return [n for n, p in enumerate(text.decode("utf-8", "replace").split("\f")[:-1], 1)
+            if page_flag(p)]
+
+
+def draw_page(data: bytes, n: int) -> bytes:
+    return _pipe([_poppler("pdftoppm"), "-f", str(n), "-l", str(n), "-scale-to", "2400", "-"], data)
+
+
+def run_pdf(pdf: Path, reader=read_photo, model: str | None = None, pages=pages_without_text,
+            draw=draw_page) -> list[str]:
+    """As run(), for the pages of one PDF that have no usable text of their own."""
+    target = pdf.with_name(pdf.stem + PDF_SUFFIX)
+    old = target.read_text(encoding="utf-8") if target.exists() else ""
+    if old and not old.startswith(PDF_MARK):
+        raise SystemExit("%s was not written by this program: left alone" % target)
+    data = pdf.read_bytes()
+    sha = hashlib.sha256(data).hexdigest()
+    todo = pages(data)
+    if not todo:
+        print("%s: every page has text already" % pdf.name, flush=True)
+        return []
+    model = model or model_id()
+    done = {s["page"]: s for s in parse(old) if s["sha256"] == sha and "not_read" not in s}
+    failed = []
+    for k, n in enumerate(todo, 1):
+        if n in done and done[n]["model"] == model:
+            continue
+        new = {"page": n, "sha256": sha, "model": model}
+        try:
+            done[n] = {**new, "text": reader(draw(data, n))}
+            print("%s %d/%d %s p. %d" % (datetime.now(timezone.utc).strftime("%H:%M:%SZ"), k,
+                                         len(todo), pdf.name, n), flush=True)
+        except Exception as exc:                    # noqa: BLE001 - one bad page, not the job
+            failed.append("%s p. %d: %s" % (pdf.name, n, exc))
+            print("FAILED", failed[-1], flush=True)
+            done.setdefault(n, {**new, "not_read": str(exc)[:200], "text": ""})
+        tmp = target.with_name(target.name + ".partial")
+        tmp.write_bytes(render_pdf(pdf.name, [done[i] for i in sorted(done)]).encode())
+        os.replace(tmp, target)
+    return failed
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("folder", type=Path)
-    ap.add_argument("--title", required=True)
+    ap.add_argument("source", type=Path, nargs="+", help="one folder of photos, or PDF files")
+    ap.add_argument("--title", help="needed for a folder of photos")
     a = ap.parse_args()
-    bad = run(a.folder, a.title)
-    print("%d photo(s) could not be read" % len(bad) if bad else "all photos read")
+    if all(p.suffix.lower() == ".pdf" for p in a.source):
+        bad = [b for p in a.source for b in run_pdf(p)]
+    elif len(a.source) == 1 and a.source[0].is_dir() and a.title:
+        bad = run(a.source[0], a.title)
+    else:
+        ap.error("give PDF files, or one folder of photos with --title")
+    print("%d page(s) could not be read" % len(bad) if bad else "nothing is left to read")
     sys.exit(1 if bad else 0)
 
 

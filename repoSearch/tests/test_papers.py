@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -347,3 +349,99 @@ def test_a_photographed_page_that_was_not_read_is_listed(lib):
 def test_an_ordinary_markdown_file_is_still_read_in_parts(lib):
     (lib.folder / "OCR.md").write_text("notes\nneedle", encoding="utf-8")
     assert lib.open().search("needle")["results"][0]["lines"] == "1-200"
+
+
+def _scan_text(lib, pdf, **pages):
+    """Write the .ocr.md of `pdf` for {p1: text}; None is a page the model could not read."""
+    from repos_core import ocr
+    sha = hashlib.sha256((lib.folder / pdf).read_bytes()).hexdigest()
+    p = lib.folder / (pdf[:-4] + ocr.PDF_SUFFIX)
+    p.write_bytes(ocr.render_pdf(pdf, [
+        {"page": int(k[1:]), "sha256": sha, "model": "m@1", "text": t or "",
+         **({} if t else {"not_read": "stuck"})} for k, t in pages.items()]).encode())
+    return p
+
+
+def test_a_scanned_page_read_by_a_model_is_a_page_of_its_pdf(lib):
+    lib.put("s.pdf", "own text wins" + FILL, "", "", "")
+    ix = lib.open()
+    before = ix.search("wohlgeordnet")["searched"]
+    assert before["pdf_pages_unreadable"] == {"little_text": 3}
+    md = _scan_text(lib, "s.pdf", p1="impostor", p2="eine wohlgeordnete Menge", p3=None)
+    r = ix.search("wohlgeordnete")                  # noticed without a restart
+    assert _hits(r) == [("s.pdf", 2)] and "check the page" in r["results"][0]["caution"]
+    s = r["searched"]
+    assert (s["papers"], s["pdf_pages"], s["pdf_pages_read_by_model"]) == (1, 4, 1)
+    assert s["pdf_pages_unreadable"] == {"little_text": 2}
+    assert s["papers_digest"] != before["papers_digest"]
+    assert ix.papers()["papers"][0]["unreadable_pages"] == {"little_text": "3-4"}
+    own = ix.search("wins")["results"][0]
+    assert "caution" not in own and ix.search("impostor")["total"] == 0
+    page = ix.read("s.pdf", 2)["content"][0]
+    assert page["text"] == "eine wohlgeordnete Menge" and "caution" in page
+    assert "caution" in ix.search("wohlgeordnete Menge", within="paper")["results"][0]["best_pages"][0]
+    _scan_text(lib, "s.pdf", p2="corrected later")
+    assert ix.search("corrected")["total"] == 1 and ix.search("wohlgeordnete")["total"] == 0
+    md.unlink()
+    assert ix.search("corrected")["searched"]["pdf_pages_unreadable"] == {"little_text": 3}
+
+
+def test_scan_text_of_other_bytes_is_not_used(lib):
+    lib.put("s.pdf", "", "")
+    _scan_text(lib, "s.pdf", p1="needle")
+    ix = lib.open()
+    assert ix.search("needle")["total"] == 1
+    lib.put("s.pdf", "", "", "")
+    assert ix.search("needle")["total"] == 0
+
+
+def test_a_second_copy_without_scan_text_does_not_undo_it(lib):
+    lib.put("b.pdf", "", "")
+    md = _scan_text(lib, "b.pdf", p1="needle")
+    ix = lib.open()
+    assert ix.search("needle")["total"] == 1
+    lib.put("a.pdf", "", "")
+    r = ix.search("needle")
+    assert r["total"] == 1 and r["results"][0]["same_bytes_at"] == ["b.pdf"]
+    md.unlink()
+    assert ix.search("needle")["total"] == 0
+
+
+def test_scan_text_whose_pdf_is_gone_is_an_ordinary_file(lib):
+    lib.put("s.pdf", "")
+    _scan_text(lib, "s.pdf", p1="needle")
+    ix = lib.open()
+    ix.scan()
+    (lib.folder / "s.pdf").unlink()
+    assert _hits(ix.search("needle")) == [("s.ocr.md", 1)]
+
+
+def test_an_index_made_before_scans_were_read_is_upgraded_in_place(lib):
+    lib.put("s.pdf", "alpha" + FILL)
+    ix = lib.open()
+    ix.scan()
+    with sqlite3.connect(ix.db_path) as c:
+        c.execute("ALTER TABLE units DROP COLUMN by_model")
+    c.close()
+    assert lib.open().search("alpha")["total"] == 1
+
+
+def test_the_command_reads_a_real_pdf_and_the_index_uses_it(tmp_path):
+    if not (shutil.which("pdftotext") and shutil.which("pdftoppm")):
+        pytest.skip("pdftotext and pdftoppm are not both installed")
+    pytest.importorskip("PIL")
+    import io
+    from PIL import Image
+    from repos_core import ocr
+    pdf = tmp_path / "s.pdf"
+    pdf.write_bytes(_pdf("x", "y"))                 # too little text to count as readable
+    sizes = []
+
+    def reader(data):
+        sizes.append(max(Image.open(io.BytesIO(data)).size))
+        return "read %d" % len(sizes)
+    assert ocr.run_pdf(pdf, reader, "m@1") == [] and sizes == [2400, 2400]
+    cfg = tmp_path / "papers.json"
+    cfg.write_text(json.dumps({"roots": [{"name": "l", "path": str(tmp_path)}]}), encoding="utf-8")
+    r = Papers(tmp_path / "p.sqlite3", cfg).search('"read 2"')
+    assert _hits(r) == [("s.pdf", 2)]

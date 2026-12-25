@@ -71,6 +71,8 @@ _PHOTO = re.compile(r"^\[photo: (.+)\]$", re.M)
 PHOTO_CAUTION = ("read from a photo by a model, never to be quoted: words, formulas and page numbers "
                  "can be wrong or missing where the text looks right, and lines of the facing page "
                  "can be mixed in, so check the photo")
+SCAN_CAUTION = ("read from the page image by a model, never to be quoted: words and formulas can be "
+                "wrong or missing where the text looks right, so check the page")
 _EDGE_NUMBER = re.compile(r"(?<![\w.])\d{1,4}(?![\w.])")
 
 
@@ -234,6 +236,8 @@ class Papers:
                 raise RepoError("paper index %s has schema %s, this server needs %d"
                                 % (self.db_path, have, SCHEMA_VERSION),
                                 "that file is removed, so the papers are read again", "config")
+            if "by_model" not in {r[1] for r in c.execute("PRAGMA table_info(units)")}:
+                c.execute("ALTER TABLE units ADD COLUMN by_model INTEGER NOT NULL DEFAULT 0")
             # A folder taken out of the configuration is no longer searched. One that is merely
             # missing today keeps its rows: see _walk.
             for (r,) in c.execute("SELECT DISTINCT root FROM files").fetchall():
@@ -250,6 +254,7 @@ class Papers:
         c.execute("PRAGMA journal_mode=WAL")
         c.execute("PRAGMA synchronous=NORMAL")
         c.execute("PRAGMA temp_store=MEMORY")
+        c.create_function("scan_of", 1, lambda e: (e or "").partition(" | scan ")[2])
         return c
 
     # ---------------------------------------------------------------- reading the folders
@@ -263,18 +268,46 @@ class Papers:
             raise exc
         for d, dirs, names in os.walk(root, onerror=stop):
             dirs[:] = [x for x in dirs if x != ".git"]
+            beside = {n[:-4] + ocr.PDF_SUFFIX for n in names if n.lower().endswith(".pdf")}
             for n in names:
+                if n in beside:                     # part of its PDF, not a paper of its own
+                    continue
                 p = os.path.join(d, n)
                 ext = os.path.splitext(n)[1].lower()
                 if ext not in EXTENSIONS:
                     other[ext or "(none)"] = other.get(ext or "(none)", 0) + 1
                     continue
                 try:
-                    s = os.stat(p)
+                    key = self._stamp(p)
                 except FileNotFoundError:           # gone since the listing
                     continue
-                found[os.path.relpath(p, root).replace(os.sep, "/")] = (s.st_size, s.st_mtime_ns)
+                found[os.path.relpath(p, root).replace(os.sep, "/")] = key
         return found, other
+
+    @staticmethod
+    def _scan_text(pdf) -> Path:
+        return Path(os.path.splitext(pdf)[0] + ocr.PDF_SUFFIX)
+
+    def _stamp(self, path) -> tuple[int, int]:
+        """(size, time) of a file; for a PDF, plus those of the scan text beside it, so that a
+        change in either is noticed."""
+        s = os.stat(path)
+        if str(path).lower().endswith(".pdf"):
+            try:
+                t = os.stat(self._scan_text(path))
+                return s.st_size + t.st_size, s.st_mtime_ns + t.st_mtime_ns
+            except FileNotFoundError:
+                pass
+        return s.st_size, s.st_mtime_ns
+
+    def _scan_pages(self, pdf: Path, sha: str) -> tuple[dict[int, str], str]:
+        """({page: text read by a model}, digest of that), or ({}, "") without any."""
+        try:
+            texts = ocr.pdf_texts(self._scan_text(pdf).read_text(encoding="utf-8"), sha)
+        except (OSError, ValueError, KeyError):
+            texts = {}
+        return texts, hashlib.sha256(json.dumps(sorted(texts.items())).encode()
+                                     ).hexdigest()[:16] if texts else ""
 
     def _pdf_pages(self, data: bytes, sha: str) -> list[str]:
         if not self.pdftotext:
@@ -309,17 +342,24 @@ class Papers:
 
     def _extract(self, root: str, path: str, full: Path) -> dict:
         try:
-            stat = full.stat()
+            size, mtime = self._stamp(full)
             data = full.read_bytes()
         except OSError as exc:
             return {"root": root, "path": path, "sha": None, "error": str(exc)[:200]}
         sha = hashlib.sha256(data).hexdigest()
         out = {"root": root, "path": path, "sha": sha, "bytes": len(data), "error": None,
-               "size": stat.st_size, "mtime": stat.st_mtime_ns,
+               "size": size, "mtime": mtime,
                "kind": "pdf" if path.lower().endswith(".pdf") else "text"}
+        texts, out["scan"] = self._scan_pages(full, sha) if out["kind"] == "pdf" else ({}, "")
         with closing(self._connect()) as c:
-            if c.execute("SELECT 1 FROM docs WHERE sha=? AND error IS NULL AND extractor LIKE ?",
-                         (sha, "v%d %%" % EXTRACT_VERSION)).fetchone():
+            row = c.execute("SELECT id, scan_of(extractor) FROM docs WHERE sha=? AND error IS NULL AND "
+                            "extractor LIKE ?", (sha, "v%d %%" % EXTRACT_VERSION)).fetchone()
+            if row and not out["scan"] and row[1]:  # another copy of this PDF may have the scan text
+                folders = dict(self.roots)
+                if any(self._scan_pages(folders[r] / p, sha)[1] for r, p in c.execute(
+                        "SELECT root, path FROM files WHERE doc_id=?", (row[0],)) if r in folders):
+                    return out
+            if row and row[1] == out["scan"]:
                 return out                          # these bytes are already indexed
         try:
             if out["kind"] == "pdf":
@@ -338,6 +378,9 @@ class Papers:
                 pages = ["\n".join(lines[k:k + SPLIT_LINES])
                          for k in range(0, len(lines), SPLIT_LINES)]
             out["pages"] = [clean(p) for p in pages]
+            out["by_model"] = {n for n, p in enumerate(out["pages"], 1) if n in texts and page_flag(p)}
+            for n in out["by_model"]:
+                out["pages"][n - 1] = clean(texts[n])
         except RepoError as exc:
             out["error"], out["pages"] = str(exc), []
         return out
@@ -355,17 +398,21 @@ class Papers:
             doc = c.execute("INSERT INTO docs(id, sha, kind, bytes, units, error, extractor, "
                             "indexed_at) VALUES(?,?,?,?,?,?,?,?)", (
                                 row and row[0], d["sha"], d["kind"], d["bytes"], len(d["pages"]),
-                                d["error"], "v%d %s" % (EXTRACT_VERSION, self.pdftotext if pdf else
-                                                        "text"), _now())).lastrowid
+                                d["error"], "v%d %s%s" % (
+                                    EXTRACT_VERSION, self.pdftotext if pdf else "text",
+                                    " | scan " + d["scan"] if d.get("scan") else ""),
+                                _now())).lastrowid
             nums = (printed_numbers(d["pages"]) if pdf else
                     d.get("labels") or [None] * len(d["pages"]))
             texts, alts = [], [Path(d["path"]).stem]
             for n, (raw, num) in enumerate(zip(d["pages"], nums), 1):
                 text = join_lines(raw)
                 alt = " zqzq ".join(x for x in (raw if text != raw else "", names_of(text)) if x)
-                uid = c.execute("INSERT INTO units(doc_id, n, printed, flag) VALUES(?,?,?,?)",
-                                (doc, n, num, page_flag(raw) if pdf else
-                                 d["flags"][n - 1] if "flags" in d else None)).lastrowid
+                model = n in d.get("by_model", ())
+                uid = c.execute("INSERT INTO units(doc_id, n, printed, flag, by_model) "
+                                "VALUES(?,?,?,?,?)",
+                                (doc, n, num, None if model else page_flag(raw) if pdf else
+                                 d["flags"][n - 1] if "flags" in d else None, model)).lastrowid
                 c.execute("INSERT INTO words(rowid, text, alt) VALUES(?,?,?)", (uid, text, alt))
                 texts.append(text)
                 alts.append(alt)
@@ -477,12 +524,16 @@ class Papers:
     def _searched(self, c, path_glob: Optional[str], full: bool) -> dict:
         docs, files = c.execute("SELECT (SELECT count(*) FROM sel), (SELECT count(*) FROM files f "
                                 "JOIN sel ON sel.id=f.doc_id)").fetchone()
-        photos, unread = c.execute("SELECT count(*), count(u.flag) FROM units u JOIN sel ON sel.id=u.doc_id JOIN docs d "
-                           "ON d.id=u.doc_id WHERE d.kind='photos'").fetchone()
+        photos, unread = c.execute(
+            "SELECT count(*), count(u.flag) FROM units u JOIN sel ON sel.id=u.doc_id JOIN docs d "
+            "ON d.id=u.doc_id WHERE d.kind='photos'").fetchone()
         flags = dict(c.execute("SELECT coalesce(u.flag, ''), count(*) FROM units u JOIN sel ON "
                                "sel.id=u.doc_id JOIN docs d ON d.id=u.doc_id WHERE d.kind='pdf' "
                                "GROUP BY 1"))
-        shas = [s for (s,) in c.execute("SELECT sha FROM docs JOIN sel USING(id) ORDER BY sha")]
+        by_model = c.execute("SELECT count(*) FROM units u JOIN sel ON sel.id=u.doc_id WHERE "
+                             "u.by_model").fetchone()[0]
+        shas = [s for (s,) in c.execute("SELECT sha || scan_of(extractor) FROM docs JOIN sel USING(id) "
+                                        "ORDER BY sha")]
         other: dict[str, int] = {}
         for by in self._other.values():
             for e, n in by.items():
@@ -493,6 +544,7 @@ class Papers:
                "pdf_pages": sum(flags.values()), "photographed_pages": photos,
                "photographed_pages_not_read": unread,
                "pdf_pages_unreadable": {k: v for k, v in flags.items() if k},
+               "pdf_pages_read_by_model": by_model,
                "papers_not_read": failed, "file_types_not_searched": other,
                "extensions": list(EXTENSIONS), "checked_at": self._checked,
                "papers_digest": hashlib.sha256("\n".join(shas).encode()).hexdigest()}
@@ -541,7 +593,8 @@ class Papers:
         return out
 
     @staticmethod
-    def _page(kind: str, n: int, printed: Optional[str], flag: Optional[str], text: str) -> dict:
+    def _page(kind: str, n: int, printed: Optional[str], flag: Optional[str], by_model: int,
+              text: str) -> dict:
         if kind == "photos":
             return {"page": n, "printed_page": printed, "photos": _PHOTO.findall(text),
                     "caution": PHOTO_CAUTION, **({"unreadable": flag} if flag else {})}
@@ -552,6 +605,8 @@ class Papers:
             out["printed_page"] = printed
         if flag:
             out["unreadable"] = flag
+        if by_model:
+            out["caution"] = SCAN_CAUTION
         return out
 
     def search(self, query: str, within: str = "page", path_glob: Optional[str] = None,
@@ -589,10 +644,10 @@ class Papers:
                 if within == "paper":
                     r["best_pages"] = self._best_pages(c, doc, match, query, words)
                 else:
-                    kind, n, printed, flag, text = c.execute(
-                        "SELECT d.kind, u.n, u.printed, u.flag, w.text FROM units u JOIN docs d ON "
+                    *page, text = c.execute(
+                        "SELECT d.kind, u.n, u.printed, u.flag, u.by_model, w.text FROM units u JOIN docs d ON "
                         "d.id=u.doc_id JOIN words w ON w.rowid=u.id WHERE u.id=?", (unit,)).fetchone()
-                    r.update(self._page(kind, n, printed, flag, text), excerpt=excerpt(text, query, words))
+                    r.update(self._page(*page, text), excerpt=excerpt(text, query, words))
                 results.append(r)
             searched = self._searched(c, path_glob, full=total == 0)
         return {"query": query, "within": within, "total": total, "papers": papers,
@@ -605,12 +660,12 @@ class Papers:
         """Up to 3 pages: ones that match the whole query, else ones with the most of its words."""
         for m in (match, " OR ".join('"%s"' % w for w in words)):
             rows = c.execute(
-                "SELECT d.kind, u.n, u.printed, u.flag, w.text FROM words w JOIN units u ON "
+                "SELECT d.kind, u.n, u.printed, u.flag, u.by_model, w.text FROM words w JOIN units u ON "
                 "u.id=w.rowid JOIN docs d ON d.id=u.doc_id WHERE words MATCH ? AND w.rowid BETWEEN "
                 "(SELECT min(id) FROM units WHERE doc_id=?) AND (SELECT max(id) FROM units WHERE "
                 "doc_id=?) ORDER BY w.rank LIMIT 3", (m, doc, doc)).fetchall()
             if rows:
-                return [{**self._page(*r), "excerpt": excerpt(r[4], query, words)} for r in rows]
+                return [{**self._page(*r), "excerpt": excerpt(r[-1], query, words)} for r in rows]
         return []                                   # matched on the file name alone
 
     def papers(self, path_glob: Optional[str] = None, unreadable_only: bool = False,
@@ -665,14 +720,14 @@ class Papers:
             if page > units:
                 raise RepoError("%s has %d %s" % (paper, units, "parts" if kind == "text" else "pages"),
                                 "page is 1 to %d" % units, "validation")
-            rows = c.execute("SELECT d.kind, u.n, u.printed, u.flag, w.text FROM units u JOIN docs d "
+            rows = c.execute("SELECT d.kind, u.n, u.printed, u.flag, u.by_model, w.text FROM units u JOIN docs d "
                              "ON d.id=u.doc_id JOIN words w ON w.rowid=u.id WHERE u.doc_id=? AND "
                              "u.n BETWEEN ? AND ? ORDER BY u.n",
                              (doc, page, page + pages - 1)).fetchall()
             head = self._paper(c, doc)
         return {**head, "text_is": "extracted by program: formulas and layout may be wrong, so "
                 "check the page itself before quoting",
-                "content": [{**self._page(*r), "text": r[4]} for r in rows]}
+                "content": [{**self._page(*r), "text": r[-1]} for r in rows]}
 
     def status(self) -> dict:
         with closing(self._connect()) as c:

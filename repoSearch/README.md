@@ -131,6 +131,16 @@ halves.
 `OCR.md` is a plain-text copy of the pages. If the book is under copyright, keep that folder private too.
 The model runs on this computer, but whatever client asks for a page receives its text.
 
+### Scanned PDFs
+
+    python -m repos_core.ocr <scan.pdf> [more.pdf ...]
+
+does the same for the pages of a PDF that have no usable text. It also needs `pdftoppm`, from Poppler. The
+text goes to `<scan>.ocr.md` beside the PDF, and the PDF is not changed. In a search such a page is an
+ordinary page of its PDF, with a `caution`, and `searched` counts it in `pdf_pages_read_by_model`. A page
+that has usable text of its own keeps it. If the PDF is replaced by another file, the old scan text is no
+longer used. The rules above on quoting, on running it again and on copyright hold here too.
+
 ## Copies
 
 Each repository is a bare partial git clone under `copies/`. Adding a version fetches that commit's
@@ -208,8 +218,8 @@ A version that was asked for and that GitHub did not supply is kept: `versions()
 ## Limits
 
 - GitHub only, public repositories only.
-- The server does not read images or scanned PDF pages itself. Photos of book pages can be read
-  beforehand: see [Photographed pages](#photographed-pages).
+- The server does not read images or scanned PDF pages itself. A separate command can read them
+  beforehand: see [Photographed pages](#photographed-pages) and [Scanned PDFs](#scanned-pdfs).
 - GitHub also serves commits that exist only in a fork of the repository, so a full id is proof of
   the contents, not proof that the commit is on one of that repository's branches. A short id is
   checked against the branches and tags, unless it matches a version already held; one that matches
