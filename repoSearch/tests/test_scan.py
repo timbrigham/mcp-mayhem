@@ -119,9 +119,10 @@ theorem last : B := y
     assert say["absx"]["statement"].endswith("|x| ≤ 1") and say["f"]["statement"].endswith("Nat → Nat")
     t2 = "theorem g : A ∧\n  |g x| = (fun y => y) x := foo\ndef h : N → N\n  |0 => 1\n  | x => x\n"
     assert decls.find(t2, "a.lean")[0]["statement"].endswith("(fun y => y) x")
-    t3 = "axiom g : A ∧\n  |g x| = (fun y => y) x\ninductive T : Type\n  | mk : T\n"
+    t3 = "axiom g : A ∧\n  |g x| = (fun y => y) x\ninductive T : Type\n  | mk : T\nclass inductive N (a : Type) : Prop\n  | intro : a → N a\n"
     assert [d["statement"].split("\n")[-1].strip() for d in decls.find(t3, "a.lean")] == [
-        "|g x| = (fun y => y) x", "inductive T : Type"]
+        "|g x| = (fun y => y) x", "inductive T : Type",
+        "class inductive N (a : Type) : Prop"]
     assert decls.find(t2, "a.lean")[1]["statement"] == "def h : N → N"
     assert say["long"]["statement"].split() == "axiom long : A ∧ B".split()
     assert say["next"]["statement"] == "axiom next : C" and "inl" in say

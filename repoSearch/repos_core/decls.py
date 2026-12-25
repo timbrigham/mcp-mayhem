@@ -285,7 +285,7 @@ def find(text: str, path: str, name: str = "", how: str = "contains", pattern=No
             end = starts[last] - 1
         else:
             stop = (_ROCQ_STOP if lang == "rocq" else
-                    _LEAN_STOP_INDUCTIVE if kind == "inductive" else
+                    _LEAN_STOP_INDUCTIVE if "inductive" in masked[starts[line]:at].split() else
                     _LEAN_STOP_BLANK if kind in _LEAN_OPEN_ENDED else _LEAN_STOP)
             end, ended = _bracket_end(masked, at + len(declared), stop)
             end += ended == "."
