@@ -11,7 +11,7 @@ from __future__ import annotations
 import re
 from bisect import bisect_right
 
-EXTENSIONS = (".lean", ".v", ".agda", ".lagda", ".lagda.md", ".mm")
+EXTENSIONS = (".lean", ".v", ".agda", ".lagda", ".lagda.md", ".lagda.tex", ".mm")
 MATCHES = ("exact", "prefix", "suffix", "contains")
 MAX_LINES, MAX_CHARS = 200, 20_000  # a statement that runs longer is cut, and says so
 
@@ -19,7 +19,7 @@ MAX_LINES, MAX_CHARS = 200, 20_000  # a statement that runs longer is cut, and s
 def language(path: str) -> str:
     p = path.lower()
     for ext, lang in ((".lean", "lean"), (".v", "rocq"), (".agda", "agda"), (".lagda", "agda"),
-                      (".lagda.md", "agda"), (".mm", "metamath")):
+                      (".lagda.md", "agda"), (".lagda.tex", "agda"), (".mm", "metamath")):
         if p.endswith(ext):
             return lang
     return ""
@@ -30,7 +30,8 @@ def name_matches(declared: str, name: str, how: str) -> bool:
     parts = declared.split(".")
     tails = [".".join(parts[i:]) for i in range(len(parts))]
     if how == "exact":
-        return name in tails
+        # `Foo.bar` may be `bar` inside `namespace Foo`: find() then checks the namespace.
+        return name in tails or name.endswith("." + declared)
     if how == "prefix":
         return any(t.startswith(name) for t in tails)
     return declared.endswith(name) if how == "suffix" else name in declared
@@ -50,7 +51,7 @@ def mask(text: str, lang: str) -> str:
     token, opener, closer = {"lean": (_LEAN_TOKEN, "/-", "-/"), "rocq": (_ROCQ_TOKEN, "(*", "*)"),
                              "agda": (_AGDA_TOKEN, "{-", "-}")}[lang]
     # Inside a comment only its marks count. Looking for strings there too rescanned the text at
-    # every quotation mark, and took most of the time (measured 2026-12-24).
+    # every quotation mark: 2.7 s for 400 files instead of 1.2 (measured 2026-12-24).
     marks = re.compile(re.escape(opener) + "|" + re.escape(closer))
     out, at, i, depth, start = [], 0, 0, 0, 0
     while True:
@@ -78,7 +79,7 @@ def mask(text: str, lang: str) -> str:
 
 
 _LEAN = re.compile(
-    r"^[ \t]*(?:@\[[^\]\n]*(?:\][^\]\n]*)?\]\s*)*(?:(?:private|protected|public|noncomputable|unsafe|"
+    r"^[ \t]*(?:(?:open|set_option|omit|include|variable)\b[^\n]*?\bin[ \t]+)*(?:@\[[^\]\n]*(?:\][^\]\n]*)?\]\s*)*(?:(?:private|protected|public|noncomputable|unsafe|"
     r"partial|nonrec|scoped|local|meta)\s+)*(theorem|lemma|def|abbrev|instance|structure|class|"
     r"inductive|axiom|opaque)\s+(?:inductive\s+)?(«[^»\n]+»|[^\s:(){}\[\]⦃⦄,|]+)", re.M)
 _ROCQ = re.compile(
@@ -110,17 +111,20 @@ def _bracket_end(masked: str, i: int, stop: "re.Pattern") -> tuple[int, str]:
         elif t == ":=" and local:
             local -= 1
         else:
-            return m.start(), t.strip() or "blank line"
+            return m.start(), t.strip() or "next command"
     return len(masked), "end of file"
 
 
 _OPEN, _CLOSE = "([{⦃⟨", ")]}⦄⟩"
 _BRACKETS = r"[(\[{⦃⟨]|[)\]}⦄⟩]|\b(?:let|have)\b|:=|"
-_NEXT = r"^(?:@\[|end|theorem|lemma|def|namespace|section|instance|structure|example)\b"
-_LEAN_STOP = re.compile(_BRACKETS + r"^[ \t]*\|(?!\|)|\bwhere\b|" + _NEXT, re.M)
-# These need no `:=`, so a blank line ends them.
+_NEXT = r"^[ \t]*(?:@\[|end|theorem|lemma|def|namespace|section|instance|structure|example)\b"
+_LEAN_STOP = re.compile(_BRACKETS + r"^[ \t]*\|(?=[^\n]*=>)|\bwhere\b|" + _NEXT, re.M)
+# These need no `:=`: a constructor, or the next line that is not indented, ends them.
 _LEAN_OPEN_ENDED = {"axiom", "opaque", "structure", "class", "inductive"}
-_LEAN_STOP_BLANK = re.compile(_LEAN_STOP.pattern + r"|(?<=\n)[ \t]*(?=\n)", re.M)
+_LEAN_STOP_BLANK = re.compile(_LEAN_STOP.pattern +
+                              r"|^[ \t]*\|(?!\|)|^(?=[^\s)\]}⦄⟩:])", re.M)
+# A statement cannot end on one of these, so ending there means the end was misjudged.
+_DANGLING = re.compile(r"(?:\s(?:→|->|↔|<->|[=∀∃∧∨¬≤≥<+*]|\\/|/\\)|[:,(\[{])$")
 _ROCQ_STOP = re.compile(_BRACKETS + r"\.(?=\s|\Z)")
 
 
@@ -184,7 +188,7 @@ def _heads(masked: str, lang: str):
 
 
 _ROCQ_SENTENCE = re.compile(r"\.(?=\s|\Z)")
-_ROCQ_START = re.compile(r"(?:Section|Module(?:\s+Type)?)\s+(?!Import\b|Export\b)([\w']+)(?!.*:=)", re.S)
+_ROCQ_START = re.compile(r"(Section|Module(?:\s+Type)?)\s+(?!Import\b|Export\b)([\w']+)(?!.*:=)", re.S)
 _ROCQ_ASSUME = re.compile(r"(?:#\[[^\]]*\]\s*)?(?:Context|Variables?|Hypothes[ie]s)\b")
 _LEAN_START = re.compile(r"\s*(?:noncomputable\s+)?(namespace|section|mutual)\b[ \t]*(\S*)")
 _LEAN_ASSUME = re.compile(r"\s*(?:variable|universe)\b")
@@ -192,7 +196,7 @@ _AGDA_MODULE = re.compile(r"([ \t]*)module\s+(\S+)")
 
 
 def _context(lines: list[str], masked: list[str], line: int, lang: str) -> tuple[str, list[str]]:
-    """(enclosing namespaces, sections or modules, the assumption lines in scope AS WRITTEN).
+    """(enclosing namespaces or modules, the assumption lines in scope AS WRITTEN).
     Nothing is resolved: which of them the statement uses is for the reader to decide."""
     if lang == "agda":
         heads = [(k, m) for k in range(line) if (m := _AGDA_MODULE.match(masked[k]))]
@@ -219,7 +223,7 @@ def _context(lines: list[str], masked: list[str], line: int, lang: str) -> tuple
             sentence = text[at:stop.start()].strip()
             at = stop.end()
             if m := _ROCQ_START.match(sentence):
-                stack.append((m.group(1), []))
+                stack.append(("" if m.group(1) == "Section" else m.group(2), []))
             elif re.match(r"End\s+[\w']+$", sentence):
                 if len(stack) > 1:
                     stack.pop()
@@ -230,7 +234,7 @@ def _context(lines: list[str], masked: list[str], line: int, lang: str) -> tuple
     while k < line:
         j = k + 1
         if m := _LEAN_START.match(masked[k]):
-            stack.append(("" if m.group(1) == "mutual" else m.group(2), []))
+            stack.append((m.group(2) if m.group(1) == "namespace" else "", []))
         elif re.match(r"\s*end\b", masked[k]):
             if len(stack) > 1:
                 stack.pop()
@@ -247,7 +251,7 @@ def find(text: str, path: str, name: str = "", how: str = "contains", pattern=No
     """Every declaration whose name matches and whose statement matches `pattern` (a compiled
     expression, tried on the statement with each run of white space as one space)."""
     lang = language(path)
-    if not lang or name not in text:
+    if not lang or (name.rsplit(".", 1)[-1] if how == "exact" else name) not in text:
         return []
     text = text.replace("\r\n", "\n")
     if lang == "metamath":
@@ -269,9 +273,11 @@ def find(text: str, path: str, name: str = "", how: str = "contains", pattern=No
             head = line
             indent = len(lines[line]) - len(lines[line].lstrip())
             last, ended = line + 1, "end of indented block"
-            while last < len(lines) and lines[last].strip() and \
-                    len(lines[last]) - len(lines[last].lstrip()) > indent:
-                last += 1
+            for k in range(last, len(mlines)):          # a blank line or comment does not end it
+                if mlines[k].strip():
+                    if len(mlines[k]) - len(mlines[k].lstrip()) <= indent:
+                        break
+                    last = k + 1
             if kind != "signature":
                 w = re.compile(r"\bwhere\b").search(masked, at, starts[last])
                 if w:
@@ -283,11 +289,18 @@ def find(text: str, path: str, name: str = "", how: str = "contains", pattern=No
             end, ended = _bracket_end(masked, at + len(declared), stop)
             end += ended == "."
             head = row(masked.rfind(kind, 0, at))
-            complete = ended in (":=", "where", "|", ".", "blank line") or kind in _LEAN_OPEN_ENDED
+            if kind in _LEAN_OPEN_ENDED:            # not the next declaration's comment
+                end = starts[head] + len(masked[starts[head]:end].rstrip())
+            complete = ended in (":=", "where", "|", ".") or kind in _LEAN_OPEN_ENDED
+        said = masked[starts[head]:end - (ended == ".")].rstrip()
+        complete = complete and not _DANGLING.search(said)
         if pattern and not pattern.search(" ".join(text[starts[head]:end].split())):
             continue
-        first, comment = _above(lines, head, lang)
         space, outer = _context(lines, mlines, head, lang)
+        if how == "exact" and not ("." + space + "." + declared).endswith("." + name) and \
+                not declared.endswith(name):
+            continue
+        first, comment = _above(lines, head, lang)
         out.append(_entry(declared, kind, line + 1, first + 1, text[starts[first]:end].rstrip(),
                           comment, ended, complete, namespace=space, outer_context=outer))
     return out
@@ -340,7 +353,7 @@ _MM_END = re.compile(r"\$[=.]")
 
 def _mm_scope(text: str, at: int) -> tuple[list[str], list[str]]:
     """The `$e` hypotheses and `$d` conditions in force: a statement is not complete without them.
-    Looks back 200,000 characters, far beyond the longest block in set.mm's usual style."""
+    Looks back at most 200,000 characters."""
     start = max(0, at - 200_000)
     plain = re.sub(r"\$\(.*?\$\)", " ", text[start:at], flags=re.S)
     stack: list[tuple[list[str], list[str]]] = [([], [])]

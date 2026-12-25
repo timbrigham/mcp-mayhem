@@ -72,7 +72,7 @@ result).
 
 NOT FOUND: quote `searched` with it. On zero results it lists every repo@commit searched. It
 says nothing about other repositories or other commits. `complete: false` means versions are
-still being indexed.
+still being indexed, or that a file was not read.
 
 A THEOREM BY NAME: find_declaration(name) gives its whole statement, line and outer context.
 LINES BY PATTERN: search_lines(query, pattern) keeps matching lines and counts the files without one.
@@ -154,16 +154,21 @@ async def find_declaration(name: Optional[str] = None,
     """Theorems, definitions and other named declarations in Lean, Rocq, Agda and Metamath, each
     with its whole statement. Give `name`, `words`, or both.
 
-    `name` is case-sensitive; `bar` also finds a declaration written `Foo.bar`. match='suffix'
-    ('_iff_mp') and 'contains' find a part that starts at a word or camelCase boundary.
-    `words` is a search() query the FILE must also satisfy; use it to narrow a common name.
+    `name` is case-sensitive; `bar` also finds a declaration written `Foo.bar`, and `Foo.bar` finds `bar` inside `namespace Foo`. match='suffix'
+    ('_iff_mp') and 'contains' test the written name, but only in files where that part starts a
+    word or camelCase part somewhere, so a part from mid-word can be missed. `words` is a search()
+    query used to narrow a common name; in a file over 256 KB the words and the name must stand in
+    the same 200 lines.
     `pattern` is a Python regular expression tried on the whole statement, from its keyword or
     name, with line breaks as single spaces: `↔ LEM` is found on whatever line it stands.
 
     Each result: place (first of places_total), name, kind, line, start_line to end_line,
     statement, statement_complete with ended_by, comment above it, namespace, and outer_context:
     enclosing `variable`, `Context` or module-parameter text AS WRITTEN, not resolved, so check
-    whether the statement uses it. Metamath gives `hypotheses` ($e) and `distinct` ($d).
+    whether the statement uses it. Metamath gives `hypotheses` ($e) and `distinct` ($d), looking
+    back at most 200,000 characters. A definition comes without its body, a structure without its
+    fields. statement_complete is false when no proper end was found, when the text stops on an
+    operator, or when it was cut at 200 lines or 20,000 characters.
 
     `total` is exact when `complete` is true. Found by pattern, not by a compiler: declarations
     made by macros, unusual keywords or notation are missed. Commented-out ones are skipped.

@@ -142,6 +142,10 @@ def best_lines(lines: list[str], first: int, words: list[str], n: int = 4) -> li
     return [{"line": first + k, "text": lines[k].strip()[:240]} for k in keep]
 
 
+class TooManyFiles(RepoError):
+    """A scan that would read more than MAX_SCAN_FILES."""
+
+
 class Index:
     def __init__(self, db_path: Path, git: GitStore, min_free: int = MIN_FREE_BYTES,
                  max_copies: int = MAX_COPY_BYTES):
@@ -207,7 +211,8 @@ class Index:
     def count_ahead(self) -> None:
         """Count each version's files once, by type, so no search has to. Also brings those parts
         of the index into memory: the first search after a restart took 10 s (2026-12-24)."""
-        kinds = " ".join("WHEN f.path GLOB '*%s' THEN '%s'" % (e, e) for e in TEXT_EXT)
+        kinds = " ".join("WHEN f.path GLOB '*%s' THEN '%s'" % (e, e) for e in
+                         sorted({*TEXT_EXT, *decls.EXTENSIONS}, key=len, reverse=True))
         with closing(self._connect()) as c:
             for (vid,) in c.execute("SELECT id FROM versions WHERE state='indexed'").fetchall():
                 if vid not in self._tally:
@@ -429,12 +434,14 @@ class Index:
                 for r, f, s, e in c.execute(
             "SELECT repo, ref, state, error FROM requests WHERE state IN ('queued','running') ORDER BY id")]
 
-    def _searched(self, c, rows: list[tuple], path_glob: Optional[str], full: bool) -> dict:
+    def _searched(self, c, rows: list[tuple], path_glob: Optional[str], full: bool,
+                  only: Optional[tuple] = None) -> dict:
         ids = ",".join(str(r[0]) for r in rows)
+        """What was searched. `only`: the tool reads just these file types, so count just those."""
         glob, args = (" AND f.path GLOB ?", [path_glob]) if path_glob else ("", [])
         # Counting millions of file rows takes seconds, so it is remembered until the index moves.
         # Any newly searchable contents add a unit, and any new version adds a version.
-        key = (ids, path_glob, c.execute("SELECT (SELECT max(id) FROM units), "
+        key = (ids, path_glob, only, c.execute("SELECT (SELECT max(id) FROM units), "
                                          "(SELECT max(id) FROM versions)").fetchone())
         by = self._counts.get(key)
         tally = [self._tally.get(r[0]) for r in rows]
@@ -443,11 +450,17 @@ class Index:
             by = {}
             for t in tally:
                 for (e, state), n in t.items():
-                    if ext in (None, e):
+                    if ext and not e.endswith(ext):
+                        continue
+                    if only and not e.endswith(only):
+                        state = "other_type"
+                    if n:
                         by[state] = by.get(state, 0) + n
         if by is None:
-            by = dict(c.execute("SELECT b.state, count(*) FROM files f JOIN blobs b ON b.id=f.blob_id "
-                            "WHERE f.version_id IN (%s)%s GROUP BY 1" % (ids, glob), args))
+            state = "b.state" if not only else "CASE WHEN %s THEN b.state ELSE 'other_type' END" % (
+                " OR ".join("f.path GLOB '*%s'" % e for e in only))
+            by = dict(c.execute("SELECT %s, count(*) FROM files f JOIN blobs b ON b.id=f.blob_id "
+                                "WHERE f.version_id IN (%s)%s GROUP BY 1" % (state, ids, glob), args))
             if len(self._counts) > 200:
                 self._counts.clear()
             self._counts[key] = by
@@ -455,7 +468,7 @@ class Index:
         out = {"repos": len({r[1] for r in rows}), "versions": len(rows),
                "files_searched": by.get("indexed", 0),
                "files_not_searched": {k: v for k, v in by.items() if k != "indexed"},
-               "extensions": list(TEXT_EXT),
+               "extensions": list(only or TEXT_EXT),
                "versions_digest": hashlib.sha256("\n".join(names).encode()).hexdigest()}
         if path_glob:
             out["path_glob"] = path_glob
@@ -509,12 +522,12 @@ class Index:
         return out
 
     def _scan(self, query: str, match: str, job: dict, repos, versions, path_glob, limit: int,
-              offset: int, extensions=TEXT_EXT) -> dict:
+              offset: int, only: Optional[tuple] = None) -> dict:
         """Run `job` over every file matching `match`, in separate processes (see scan.py)."""
         if not 0 <= limit <= MAX_LIMIT or offset < 0:
             raise RepoError("limit %d, offset %d" % (limit, offset),
                             "limit is 0 to %d and offset is 0 or more" % MAX_LIMIT)
-        glob = " AND (%s)" % " OR ".join("lower(f.path) GLOB '*%s'" % e for e in extensions)
+        glob = " AND (%s)" % " OR ".join("f.path GLOB '*%s'" % e for e in only or TEXT_EXT)
         args = []
         if path_glob:
             glob, args = glob + " AND f.path GLOB ?", [path_glob]
@@ -524,10 +537,10 @@ class Index:
             self._hits(c, rows, match, glob, args)
             n = c.execute("SELECT count(*) FROM hit").fetchone()[0]
             if n > MAX_SCAN_FILES:
-                raise RepoError("%d files match the words, and each would have to be read" % n,
+                raise TooManyFiles("%d files match the words, and each would have to be read" % n,
                                 "at most %d files match: name fewer repos or versions, give a "
                                 "path_glob, or add rarer words" % MAX_SCAN_FILES)
-            # CROSS JOIN fixes the order: started from `files`, one hit took 4 s instead of 0.01.
+            # CROSS JOIN fixes the order: started from `files`, looking up one hit took seconds.
             files = c.execute(
                 "SELECT b.oid, min(r.name || char(0) || f.path || char(0) || v.sha), r.name, v.sha, "
                 "f.path, count(*), json_group_array(DISTINCT r.name) FROM hit h CROSS JOIN blobs b "
@@ -535,7 +548,7 @@ class Index:
                 "JOIN versions v ON v.id=f.version_id JOIN repos r ON r.id=v.repo_id WHERE 1%s "
                 "GROUP BY h.blob_id ORDER BY 2" % glob, args).fetchall()
             pending = self._pending(c)
-            searched = self._searched(c, rows, path_glob, full=False)
+            searched = self._searched(c, rows, path_glob, full=False, only=only)
         todo = [[k, f[0], f[4], [str(self.git.dir(r)) for r in json.loads(f[6]) if
                                  self.git.has_copy(r)]] for k, f in enumerate(files)]
         # Dealt out in turn: neighbours are alike in size, so the processes finish together.
@@ -557,6 +570,8 @@ class Index:
                     results.append({**self._place(f[2], f[3], f[4]), "blob": f[0],
                                     "places_total": f[5], **found[i]})
             seen += count
+        if not total:
+            searched["version_list"] = ["%s@%s" % (r[1], r[2]) for r in rows]
         no_copy = sum(g[0] is None for g in got.values())
         out = {"query": query, "total": total, "returned": len(results), "offset": offset,
                "truncated": max(0, total - offset - len(results)), "results": results,
@@ -617,10 +632,26 @@ class Index:
             find.append('("%s"%s OR "%s"%s)' % (name, star, split_name(name) or name, star))
         if words:
             find.append("(%s)" % fts_query(words)[0])
-        out = self._scan(" ".join(x for x in (name, words) if x), " AND ".join(find),
-                         {"mode": "decls", "name": name or "", "match": match if name else "contains",
-                          "pattern": pattern, "ignore_case": ignore_case},
-                         repos, versions, path_glob, limit, offset, decls.EXTENSIONS)
+
+        def scan(terms):
+            return self._scan(" ".join(x for x in (name, words) if x), " AND ".join(terms),
+                              {"mode": "decls", "name": name or "",
+                               "match": match if name else "contains",
+                               "pattern": pattern, "ignore_case": ignore_case},
+                              repos, versions, path_glob, limit, offset, decls.EXTENSIONS)
+
+        last = (name or "").rsplit(".", 1)[-1]
+        if match == "exact" and name and re.search(r"[^\W_]", last) and last != name:
+            # `A.b` may be written `b` inside `namespace A`, in another part of a large file.
+            try:
+                out = scan(['"%s"' % last] + find[1:])
+            except TooManyFiles as exc:
+                out = scan(find)
+                out["complete"] = False
+                out["note"] = ("%s; so only files that write %r in full were read. `%s` inside a "
+                               "namespace is not covered: narrow by repos or words" % (exc, name, last))
+        else:
+            out = scan(find)
         return {"match": match, "pattern": pattern, "outer_context": "listed as written, not resolved",
                 "languages": ["Lean", "Rocq", "Agda", "Metamath"], **out}
 

@@ -100,10 +100,49 @@ def test_lean_names_and_statement_patterns():
     assert names(pattern=re.compile(r"^theorem .*↔ LEM$")) == ["bar_iff_lem"]     # spans lines
 
 
+def test_lean_statements_that_are_easy_to_cut_short():
+    t = """theorem absx (x : R) :
+    |x| ≤ 1 := foo
+def f : Nat → Nat
+  | 0 => 1
+axiom long : A ∧
+
+    B
+axiom next : C
+open Classical in theorem inl : D := x
+structure Pt where
+  x : Nat
+theorem broken : A →
+theorem last : B := y
+"""
+    say = {d["name"]: d for d in decls.find(t, "a.lean")}
+    assert say["absx"]["statement"].endswith("|x| ≤ 1") and say["f"]["statement"].endswith("Nat → Nat")
+    assert say["long"]["statement"].split() == "axiom long : A ∧ B".split()
+    assert say["next"]["statement"] == "axiom next : C" and "inl" in say
+    assert [n for n, d in say.items() if not d["statement_complete"]] == ["broken"]
+    end = [decls.find(k + " a : P", "a.lean")[0] for k in ("axiom", "theorem")]
+    assert [d["statement_complete"] for d in end] == [True, False]
+
+
+def test_a_full_name_finds_a_declaration_inside_its_namespace():
+    assert one(LEAN, "a.lean", "Foo.bar_iff_lem")["line"] == 11
+    assert decls.find(LEAN, "a.lean", "Other.bar_iff_lem", "exact") == []
+    t = "namespace N\nsection S\ntheorem a : P := x\nend S\nend N\n"
+    assert one(t, "a.lean", "a")["namespace"] == "N"              # a section qualifies nothing
+    assert one(t, "a.lean", "N.a") and not decls.find(t, "a.lean", "S.a", "exact")
+
+
+def test_agda_blank_lines_and_unfinished_signatures():
+    t = "foo : A\n\n  -- why\n    → B\nfoo = x\nbad : A →\n"
+    assert one(t, "a.agda", "foo")["statement"].endswith("→ B")
+    assert one(t, "a.agda", "bad")["statement_complete"] is False
+    assert one(AGDA, "a.lagda.tex", "WEM-gives-𝟚")["line"] == 8
+
+
 def test_rocq():
     d = one(ROCQ, "a.v", "iff_wlem")
     assert d["statement"].endswith("forall A, P A.") and d["comment"].startswith("(** Equivalent")
-    assert d["outer_context"] == ["Context `{Univalence}."] and d["namespace"] == "S"
+    assert d["outer_context"] == ["Context `{Univalence}."] and "namespace" not in d
     assert decls.find(ROCQ, "a.v", "iff_hidden", "exact") == []
     assert one(ROCQ, "a.v", "after")["statement"].endswith("x.(proj) = 1.")
 
@@ -147,7 +186,19 @@ def test_lookup_through_the_index(lib):
     assert lib.find_declaration("BarBaz", "suffix")["results"][0]["name"] == "fooBarBaz"
     assert lib.find_declaration("wex", "prefix")["total"] == 1
     assert lib.find_declaration(words="LEM", pattern="↔ LEM$")["total"] == 1
-    assert lib.find_declaration("bar_iff_lem", words="nowhere")["total"] == 0
+    none = lib.find_declaration("bar_iff_lem", words="nowhere")
+    assert none["total"] == 0 and none["searched"]["version_list"]
+    assert lib.find_declaration("Foo.bar_iff_lem")["total"] == 1
+    # Only the four languages count as searched here: L, R, A, M, Exp.lean and sub/Finite.lean.
+    assert none["searched"]["files_searched"] == 6 and none["searched"]["files_not_searched"]["other_type"]
+
+
+def test_a_common_full_name_is_answered_in_part_and_says_so(lib, monkeypatch):
+    monkeypatch.setattr(index_module, "MAX_SCAN_FILES", 0)
+    with pytest.raises(RepoError, match="would have to be read"):
+        lib.find_declaration("two_iff_mp")
+    r = lib.find_declaration("Nowhere.two_iff_mp")
+    assert r["complete"] is False and "'Nowhere.two_iff_mp' in full" in r["note"]
 
 
 def test_line_counts_add_up_and_paging_is_exact(lib):
@@ -187,7 +238,9 @@ def test_too_many_files_and_bad_requests_are_refused(lib, monkeypatch):
 
 
 def test_counting_ahead_gives_the_same_counts(lib):
-    ask = lambda: [lib.search("theorem", path_glob=g)["searched"] for g in (None, "*.lean")]  # noqa: E731
+    def ask():
+        return [t(path_glob=g)["searched"] for g in (None, "*.lean", "*.md") for t in
+                (lambda **k: lib.search("theorem", **k), lambda **k: lib.find_declaration("ax_one", **k))]
     before = ask()
     lib._counts.clear()
     lib.count_ahead()

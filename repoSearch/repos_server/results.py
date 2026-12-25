@@ -38,6 +38,7 @@ class ScanResult(Result, total=False):
     files_without_match: int
     files_without_copy: int
     files_not_reached: int
+    note: str
     complete: bool
     not_yet_indexed: dict[str, Any]
     searched: dict[str, Any]
