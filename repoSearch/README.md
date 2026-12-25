@@ -2,8 +2,8 @@
 
 An MCP server that searches the text of public GitHub repositories at exact commits. Use it to check
 what a repository said at the version you cited, or whether something already exists in a set of
-repositories. It does not download whole repositories: of the file
-contents, adding a version fetches only the searchable types.
+repositories. It does not download whole repositories: of the file contents, adding a version fetches
+only the searchable types.
 
 It searches proof-assistant sources (Lean, Agda, Rocq, Isabelle, Metamath), TeX, Markdown and plain
 text, not general program code; the exact file types are under Matching. Several versions of one
@@ -100,8 +100,8 @@ A version that was asked for and that GitHub did not supply is kept: `versions()
 - GitHub only, public repositories only.
 - GitHub also serves commits that exist only in a fork of the repository, so a full id is proof of
   the contents, not proof that the commit is on one of that repository's branches. A short id is
-  checked against the branches and tags, unless it matches a version already held; one
-  that matches a commit already in the local copy is accepted too.
+  checked against the branches and tags, unless it matches a version already held; one that matches
+  a commit already in the local copy is accepted too.
 - Indexing waits when less than 20 GB of disk is free; `status()` shows the request still queued.
 
 ## Configuration

@@ -66,8 +66,9 @@ prefix*; OR / NOT in capitals. Case and accents are ignored. camelCase names mat
 parts: `positively expansive` finds isPositivelyExpansive. There is no stemming.
 
 VERSIONS: all are searched by default. Each result is one distinct file content, with the
-places that hold it (the total, and the first 20), and `not_in_versions` for searched versions of those repos that do not
-hold those exact contents (they may hold an edited copy, which is its own result).
+places that hold it (the total, and the first 20), and `not_in_versions` for searched versions of
+those repos that do not hold those exact contents (they may hold an edited copy, which is its own
+result).
 
 NOT FOUND: quote `searched` with it. On zero results it lists every repo@commit searched. It
 says nothing about other repositories or other commits. `complete: false` means versions are
