@@ -172,7 +172,6 @@ def run(folder: Path, title: str, reader=read_photo, model: str | None = None) -
         done[n] = {"page": labels[n], "file": n, "sha256": sha, "model": model, "text": text}
         if sha not in held:
             save()
-    held = {}                                       # photos that are gone or changed drop out
     save()
     return failed
 
