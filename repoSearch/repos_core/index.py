@@ -10,18 +10,23 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shutil
 import sqlite3
+import subprocess
+import sys
 import threading
 import time
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 from urllib.parse import quote
 
+from repos_core import decls
 from repos_core.gitstore import GitStore, REF_RE, REPO_RE, RepoError, SHA_RE, SHORT_RE
 
 SCHEMA_VERSION = 1
@@ -36,6 +41,9 @@ MIN_FREE_BYTES = 20_000_000_000
 MAX_COPY_BYTES = 20_000_000_000         # the git copies only, never the index (Tim, 2026-12-24)
 TRIM_RETRY_SECONDS = 3600
 MAX_LIMIT = 100
+MAX_SCAN_FILES = 60_000                 # read one by one for a line or declaration search
+SCAN_SECONDS = 40
+SCAN_PROCESSES = max(1, min(8, (os.cpu_count() or 2) // 2))
 MAX_READ_LINES = 2000
 MAX_READ_CHARS = 200_000
 
@@ -146,6 +154,7 @@ class Index:
             git._rmtree(d)
         self.wake = threading.Event()
         self._counts: dict = {}
+        self._tally: dict = {}                       # version id -> {(extension, state): files}
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         with closing(self._connect()) as c, c:
             c.executescript(_SCHEMA)
@@ -195,10 +204,22 @@ class Index:
         self.wake.set()
         return {"queued": out, "note": "runs in the background; status() lists each outcome"}
 
+    def count_ahead(self) -> None:
+        """Count each version's files once, by type, so no search has to. Also brings those parts
+        of the index into memory: the first search after a restart took 10 s (2026-12-24)."""
+        kinds = " ".join("WHEN f.path GLOB '*%s' THEN '%s'" % (e, e) for e in TEXT_EXT)
+        with closing(self._connect()) as c:
+            for (vid,) in c.execute("SELECT id FROM versions WHERE state='indexed'").fetchall():
+                if vid not in self._tally:
+                    self._tally[vid] = {(e, s): n for e, s, n in c.execute(
+                        "SELECT CASE %s ELSE '' END, b.state, count(*) FROM files f JOIN blobs b ON "
+                        "b.id=f.blob_id WHERE f.version_id=? GROUP BY 1, 2" % kinds, (vid,))}
+
     def run_background(self, stop: threading.Event) -> None:
         while not stop.is_set():
             self.wake.clear()
             try:
+                self.count_ahead()
                 worked = self.run_one()
             except Exception:                       # noqa: BLE001 - e.g. database busy: retry
                 worked = False
@@ -316,6 +337,10 @@ class Index:
         """Committed in batches: a blob with no file row is invisible to every search, so a
         half-indexed version never answers, and a restart resumes instead of starting over."""
         n = 0
+        # A file seen before under an unsearched type changes the counts of OTHER versions.
+        # Cleared before anything commits, so a search can never pair new contents with old counts.
+        if any(c.execute("SELECT 1 FROM blobs WHERE oid=?", (o,)).fetchone() for o in oids):
+            self._tally.clear()
         c.execute("BEGIN")
         for oid, data in self.git.read_blobs(repo, oids):
             if data is None:
@@ -412,6 +437,14 @@ class Index:
         key = (ids, path_glob, c.execute("SELECT (SELECT max(id) FROM units), "
                                          "(SELECT max(id) FROM versions)").fetchone())
         by = self._counts.get(key)
+        tally = [self._tally.get(r[0]) for r in rows]
+        ext = path_glob[1:] if path_glob and path_glob[1:] in TEXT_EXT and path_glob[0] == "*" else None
+        if by is None and None not in tally and (ext or not path_glob):
+            by = {}
+            for t in tally:
+                for (e, state), n in t.items():
+                    if ext in (None, e):
+                        by[state] = by.get(state, 0) + n
         if by is None:
             by = dict(c.execute("SELECT b.state, count(*) FROM files f JOIN blobs b ON b.id=f.blob_id "
                             "WHERE f.version_id IN (%s)%s GROUP BY 1" % (ids, glob), args))
@@ -430,6 +463,25 @@ class Index:
             out["version_list"] = names
         return out
 
+    @staticmethod
+    def _hits(c, rows: list[tuple], match: str, glob: str, args: list) -> None:
+        """Fill the temporary table `hit`: one row per distinct file that matches, in scope."""
+        c.execute("CREATE TEMP TABLE sel(id INTEGER PRIMARY KEY)")
+        c.executemany("INSERT INTO sel VALUES(?)", ((r[0],) for r in rows))
+        try:
+            c.execute(
+                "CREATE TEMP TABLE hit AS SELECT blob_id, unit, min(rank) AS rank FROM ("
+                "SELECT u.blob_id, u.id AS unit, w.rank AS rank FROM words w JOIN units u ON "
+                "u.id=w.rowid WHERE words MATCH ?) h WHERE EXISTS (SELECT 1 FROM files f JOIN "
+                "sel ON sel.id=f.version_id WHERE f.blob_id=h.blob_id%s) GROUP BY blob_id"
+                % glob, [match, *args])
+        except sqlite3.OperationalError as exc:
+            if "fts5" not in str(exc) and "no such column" not in str(exc):
+                raise
+            raise RepoError("the query is not valid: %s" % exc,
+                            'words, "a phrase", NEAR(a b, 10), prefix*, and AND / OR / NOT '
+                            "in capitals between terms")
+
     def search(self, query: str, repos=None, versions=None, path_glob=None, limit: int = 20,
                offset: int = 0) -> dict:
         if not 0 <= limit <= MAX_LIMIT or offset < 0:
@@ -439,22 +491,8 @@ class Index:
         with closing(self._connect()) as c:
             c.execute("BEGIN")                       # one snapshot for counts, scope and results
             rows = self._select(c, repos, versions)
-            c.execute("CREATE TEMP TABLE sel(id INTEGER PRIMARY KEY)")
-            c.executemany("INSERT INTO sel VALUES(?)", ((r[0],) for r in rows))
             glob, args = (" AND f.path GLOB ?", [path_glob]) if path_glob else ("", [])
-            try:
-                c.execute(
-                    "CREATE TEMP TABLE hit AS SELECT blob_id, unit, min(rank) AS rank FROM ("
-                    "SELECT u.blob_id, u.id AS unit, w.rank AS rank FROM words w JOIN units u ON "
-                    "u.id=w.rowid WHERE words MATCH ?) h WHERE EXISTS (SELECT 1 FROM files f JOIN "
-                    "sel ON sel.id=f.version_id WHERE f.blob_id=h.blob_id%s) GROUP BY blob_id"
-                    % glob, [match, *args])
-            except sqlite3.OperationalError as exc:
-                if "fts5" not in str(exc) and "no such column" not in str(exc):
-                    raise
-                raise RepoError("the query is not valid: %s" % exc,
-                                'words, "a phrase", NEAR(a b, 10), prefix*, and AND / OR / NOT '
-                                "in capitals between terms")
+            self._hits(c, rows, match, glob, args)
             total = c.execute("SELECT count(*) FROM hit").fetchone()[0]
             page = c.execute("SELECT h.blob_id, b.oid, b.bytes, u.first, u.last, b.lines FROM hit h "
                              "JOIN blobs b ON b.id=h.blob_id JOIN units u ON u.id=h.unit ORDER BY "
@@ -469,6 +507,122 @@ class Index:
                 out["not_yet_indexed"] = {"count": len(pending), "first": pending[:10]}
         self._add_lines(results, words)
         return out
+
+    def _scan(self, query: str, match: str, job: dict, repos, versions, path_glob, limit: int,
+              offset: int, extensions=TEXT_EXT) -> dict:
+        """Run `job` over every file matching `match`, in separate processes (see scan.py)."""
+        if not 0 <= limit <= MAX_LIMIT or offset < 0:
+            raise RepoError("limit %d, offset %d" % (limit, offset),
+                            "limit is 0 to %d and offset is 0 or more" % MAX_LIMIT)
+        glob = " AND (%s)" % " OR ".join("lower(f.path) GLOB '*%s'" % e for e in extensions)
+        args = []
+        if path_glob:
+            glob, args = glob + " AND f.path GLOB ?", [path_glob]
+        with closing(self._connect()) as c:
+            c.execute("BEGIN")
+            rows = self._select(c, repos, versions)
+            self._hits(c, rows, match, glob, args)
+            n = c.execute("SELECT count(*) FROM hit").fetchone()[0]
+            if n > MAX_SCAN_FILES:
+                raise RepoError("%d files match the words, and each would have to be read" % n,
+                                "at most %d files match: name fewer repos or versions, give a "
+                                "path_glob, or add rarer words" % MAX_SCAN_FILES)
+            # CROSS JOIN fixes the order: started from `files`, one hit took 4 s instead of 0.01.
+            files = c.execute(
+                "SELECT b.oid, min(r.name || char(0) || f.path || char(0) || v.sha), r.name, v.sha, "
+                "f.path, count(*), json_group_array(DISTINCT r.name) FROM hit h CROSS JOIN blobs b "
+                "ON b.id=h.blob_id CROSS JOIN files f ON f.blob_id=h.blob_id JOIN sel ON sel.id=f.version_id "
+                "JOIN versions v ON v.id=f.version_id JOIN repos r ON r.id=v.repo_id WHERE 1%s "
+                "GROUP BY h.blob_id ORDER BY 2" % glob, args).fetchall()
+            pending = self._pending(c)
+            searched = self._searched(c, rows, path_glob, full=False)
+        todo = [[k, f[0], f[4], [str(self.git.dir(r)) for r in json.loads(f[6]) if
+                                 self.git.has_copy(r)]] for k, f in enumerate(files)]
+        # Dealt out in turn: neighbours are alike in size, so the processes finish together.
+        parts = [p for p in (todo[k::SCAN_PROCESSES] for k in range(SCAN_PROCESSES)) if p]
+        got: dict = {}
+        if parts:
+            with ThreadPoolExecutor(len(parts)) as pool:
+                for lines in pool.map(lambda p: self._scan_part({**job, "files": p}), parts):
+                    for k, count, found in lines:
+                        got[k] = (count, found)
+        read = {k: g for k, g in got.items() if g[0] is not None}
+        total = sum(g[0] for g in read.values())
+        results, seen = [], 0
+        for k in sorted(read):
+            count, found = read[k]
+            for i in range(max(0, offset - seen), min(count, offset + limit - seen)):
+                if i < len(found):
+                    f = files[k]
+                    results.append({**self._place(f[2], f[3], f[4]), "blob": f[0],
+                                    "places_total": f[5], **found[i]})
+            seen += count
+        no_copy = sum(g[0] is None for g in got.values())
+        out = {"query": query, "total": total, "returned": len(results), "offset": offset,
+               "truncated": max(0, total - offset - len(results)), "results": results,
+               "files_with_words": len(files), "files_with_match": sum(g[0] > 0 for g in read.values()),
+               "files_without_match": sum(g[0] == 0 for g in read.values()),
+               "files_without_copy": no_copy, "files_not_reached": len(files) - len(got),
+               "complete": not pending and len(read) == len(files), "searched": searched}
+        if pending:
+            out["not_yet_indexed"] = {"count": len(pending), "first": pending[:10]}
+        return out
+
+    def _scan_part(self, job: dict) -> list:
+        script = Path(__file__).with_name("scan.py")
+        p = subprocess.Popen([sys.executable, "-X", "utf8", str(script)], stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=self.git._env())
+        data = json.dumps({**job, "budget": SCAN_SECONDS}).encode()
+        try:
+            out, err = p.communicate(data, timeout=SCAN_SECONDS + 5)
+        except subprocess.TimeoutExpired:            # stuck inside one file: keep the others
+            p.kill()
+            out, err = p.communicate()
+        else:
+            if p.returncode:
+                raise RepoError("the scan failed: %s" % err.decode("utf-8", "replace")[-300:],
+                                "the same request, retried", "unavailable")
+        return [json.loads(l) for l in out.split(b"\n")[:-1]]
+
+    @staticmethod
+    def _check_pattern(pattern: str) -> None:
+        try:
+            re.compile(pattern)
+        except re.error as exc:
+            raise RepoError("the pattern is not valid: %s" % exc, "a Python regular expression")
+
+    def search_lines(self, query: str, pattern: str, ignore_case: bool = False, repos=None,
+                     versions=None, path_glob=None, limit: int = 50, offset: int = 0) -> dict:
+        self._check_pattern(pattern)
+        out = self._scan(query, fts_query(query)[0], {"mode": "lines", "pattern": pattern,
+                         "ignore_case": ignore_case}, repos, versions, path_glob, limit, offset)
+        return {"pattern": pattern, **out}
+
+    def find_declaration(self, name: Optional[str] = None, match: str = "exact",
+                         words: Optional[str] = None, pattern: Optional[str] = None,
+                         ignore_case: bool = False, repos=None, versions=None, path_glob=None,
+                         limit: int = 20, offset: int = 0) -> dict:
+        if match not in decls.MATCHES:
+            raise RepoError("match %r" % match, "match is one of " + ", ".join(decls.MATCHES))
+        if not name and not words:
+            raise RepoError("neither name nor words was given", "name, words or both")
+        if name and (not re.search(r"[^\W_]", name) or re.search(r'[\s"]', name)):
+            raise RepoError("%r is not a name" % name, "name is one identifier, without spaces")
+        if pattern:
+            self._check_pattern(pattern)
+        find = []
+        if name:
+            # The written name, or its camelCase parts: a suffix can start inside a longer word.
+            star = "*" if match in ("prefix", "contains") else ""
+            find.append('("%s"%s OR "%s"%s)' % (name, star, split_name(name) or name, star))
+        if words:
+            find.append("(%s)" % fts_query(words)[0])
+        out = self._scan(" ".join(x for x in (name, words) if x), " AND ".join(find),
+                         {"mode": "decls", "name": name or "", "match": match if name else "contains",
+                          "pattern": pattern, "ignore_case": ignore_case},
+                         repos, versions, path_glob, limit, offset, decls.EXTENSIONS)
+        return {"match": match, "pattern": pattern, "outer_context": "listed as written, not resolved",
+                "languages": ["Lean", "Rocq", "Agda", "Metamath"], **out}
 
     def _result(self, c, bid, oid, size, first, last, nlines, glob, args) -> dict:
         places = c.execute(

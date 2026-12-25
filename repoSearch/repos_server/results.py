@@ -22,6 +22,27 @@ class SearchResult(Result, total=False):
     searched: dict[str, Any]
 
 
+class ScanResult(Result, total=False):
+    query: str
+    pattern: str | None
+    match: str
+    outer_context: str
+    languages: list[str]
+    total: int
+    returned: int
+    offset: int
+    truncated: int
+    results: list[dict[str, Any]]
+    files_with_words: int
+    files_with_match: int
+    files_without_match: int
+    files_without_copy: int
+    files_not_reached: int
+    complete: bool
+    not_yet_indexed: dict[str, Any]
+    searched: dict[str, Any]
+
+
 class LocateResult(Result, total=False):
     blob: str
     bytes: int | None

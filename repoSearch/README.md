@@ -41,6 +41,8 @@ one result, with the total number of places and the first 20 of them.
 | tool | answers |
 |---|---|
 | `search(query, repos, versions, path_glob, limit, offset)` | files holding all the words, phrase or `NEAR`, with the best lines |
+| `find_declaration(name, match, words, pattern, ...)` | theorems and definitions by name or by statement, whole |
+| `search_lines(query, pattern, ...)` | lines matching a regular expression, in the files that match `query` |
 | `read_file(repo, commit, path, start_line, end_line, allow_fetch)` | text of one pinned file, checked against its blob id. With `allow_fetch=true` it may download that file into `copies/` |
 | `locate(repo, commit, path)` or `locate(blob)` | where one exact file is held: the total, and up to 200 places |
 | `versions(repo)` | which versions are held, and their labels |
@@ -85,9 +87,28 @@ helper or hooks.
   types that are over 60 MB or have binary content are recorded with that reason and not searched.
 - Other file types can be located, not searched. Symbolic links and submodules are not recorded at all.
 
+## Declarations and line patterns
+
+`find_declaration` knows how Lean, Rocq, Agda (also literate) and Metamath start a declaration and
+where its statement ends. It returns the statement, the comment above it, the namespace, and the
+enclosing `variable`, `Context` or module-parameter text as written; it does not work out which of
+those the statement uses. For Metamath it returns the `$e` hypotheses and `$d` conditions in force. It
+works by pattern, not by compiling, so declarations made by macros or custom notation are missed.
+`statement_complete` is false when no proper end was found.
+
+- `match` is `exact`, `prefix`, `suffix` or `contains`; the last two find a part that starts at a word
+  or camelCase boundary.
+- `pattern` there is tried on the whole statement with line breaks as spaces. In `search_lines` it is
+  tried on one line at a time.
+- Both tools read the matching files from the local copies. The result counts files with a match,
+  without one, without a copy, and not reached within about 40 seconds; `complete` is false if any file
+  was not read. More than 60,000 files is refused: narrow it by repository, path or extra words.
+- At most 200 matches are listed per file; `total` counts them all.
+- Patterns run in separate processes with a time limit, so a slow one cannot block the server.
+
 ## What "not found" covers
 
-Every search answer carries `searched`: versions, files searched, and files not searched with the reason.
+Every search answer, from `search`, `find_declaration` and `search_lines`, carries `searched`: versions, files searched, and files not searched with the reason.
 On zero results it lists every `repo@commit`. An unknown repository or commit is a refusal, never an
 empty list, and `complete: false` means versions are still queued. It says nothing about any other
 repository or commit.

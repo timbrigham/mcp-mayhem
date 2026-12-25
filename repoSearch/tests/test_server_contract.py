@@ -12,7 +12,8 @@ from repos_server import server as srv      # puts the repository root on sys.pa
 from mcpcommon.vocabulary import ERROR_TYPES
 
 HERE = Path(__file__).resolve().parents[1]
-READERS = {"search", "locate", "read_file", "versions", "compare", "status"}
+READERS = {"search", "locate", "read_file", "versions", "compare", "status",
+           "find_declaration", "search_lines"}
 
 
 def _tools():

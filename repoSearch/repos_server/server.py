@@ -21,7 +21,7 @@ import os
 import sys
 import threading
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 
 import anyio.to_thread
 from mcp.server.fastmcp import FastMCP
@@ -36,7 +36,7 @@ from mcpcommon.iserror import install as _install_is_error, install_resource_cla
 
 from repos_core.gitstore import GitStore, RepoError  # noqa: E402
 from repos_core.index import Index, MAX_COPY_BYTES  # noqa: E402
-from repos_server.results import (AddResult, CompareResult, LocateResult, ReadResult,  # noqa: E402
+from repos_server.results import (AddResult, CompareResult, LocateResult, ScanResult, ReadResult,  # noqa: E402
                                   SearchResult, StatusResult, VersionsResult)
 
 HERE = Path(__file__).resolve().parents[1]
@@ -73,6 +73,9 @@ result).
 NOT FOUND: quote `searched` with it. On zero results it lists every repo@commit searched. It
 says nothing about other repositories or other commits. `complete: false` means versions are
 still being indexed.
+
+A THEOREM BY NAME: find_declaration(name) gives its whole statement, line and outer context.
+LINES BY PATTERN: search_lines(query, pattern) keeps matching lines and counts the files without one.
 
 ONE FILE: read_file(repo, commit, path) for text; locate(...) gives its places and the blob id,
 and still answers when the local copy has been deleted.
@@ -139,6 +142,53 @@ async def search(query: str, repos: Optional[list[str]] = None,
     was found or 10 or fewer versions were searched."""
     return await _guard("search", query, repos=repos, versions=versions, path_glob=path_glob,
                         limit=limit, offset=offset)
+
+
+@mcp.tool(title="Find a declaration", annotations=ToolAnnotations(title="Find a declaration", **_READ))
+async def find_declaration(name: Optional[str] = None,
+                           match: Literal["exact", "prefix", "suffix", "contains"] = "exact",
+                           words: Optional[str] = None, pattern: Optional[str] = None,
+                           ignore_case: bool = False, repos: Optional[list[str]] = None,
+                           versions: Optional[list[str]] = None, path_glob: Optional[str] = None,
+                           limit: int = 20, offset: int = 0) -> ScanResult:
+    """Theorems, definitions and other named declarations in Lean, Rocq, Agda and Metamath, each
+    with its whole statement. Give `name`, `words`, or both.
+
+    `name` is case-sensitive; `bar` also finds a declaration written `Foo.bar`. match='suffix'
+    ('_iff_mp') and 'contains' find a part that starts at a word or camelCase boundary.
+    `words` is a search() query the FILE must also satisfy; use it to narrow a common name.
+    `pattern` is a Python regular expression tried on the whole statement, from its keyword or
+    name, with line breaks as single spaces: `↔ LEM` is found on whatever line it stands.
+
+    Each result: place (first of places_total), name, kind, line, start_line to end_line,
+    statement, statement_complete with ended_by, comment above it, namespace, and outer_context:
+    enclosing `variable`, `Context` or module-parameter text AS WRITTEN, not resolved, so check
+    whether the statement uses it. Metamath gives `hypotheses` ($e) and `distinct` ($d).
+
+    `total` is exact when `complete` is true. Found by pattern, not by a compiler: declarations
+    made by macros, unusual keywords or notation are missed. Commented-out ones are skipped.
+    At most 60,000 files are read; a broader request is refused with the count."""
+    return await _guard("find_declaration", name, match=match, words=words, pattern=pattern,
+                        ignore_case=ignore_case, repos=repos, versions=versions,
+                        path_glob=path_glob, limit=limit, offset=offset)
+
+
+@mcp.tool(title="Search lines by pattern", annotations=ToolAnnotations(
+    title="Search lines by pattern", **_READ))
+async def search_lines(query: str, pattern: str, ignore_case: bool = False,
+                       repos: Optional[list[str]] = None, versions: Optional[list[str]] = None,
+                       path_glob: Optional[str] = None, limit: int = 50,
+                       offset: int = 0) -> ScanResult:
+    """Lines matching `pattern` in the files that match `query`. `query` is as in search() and picks
+    the files; `pattern` is a Python regular expression tried on ONE LINE at a time, so a statement
+    that spans lines needs find_declaration(words=..., pattern=...) instead.
+
+    `total` counts matching lines; at most 200 are listed per file. files_with_words = files_with_match + files_without_match +
+    files_without_copy (contents not held, so not read) + files_not_reached (time ran out after
+    about 40 s). `complete` is false if any file was not read. At most 60,000 files are read; a
+    broader request is refused with the count."""
+    return await _guard("search_lines", query, pattern, ignore_case=ignore_case, repos=repos,
+                        versions=versions, path_glob=path_glob, limit=limit, offset=offset)
 
 
 @mcp.tool(title="Locate a file", annotations=ToolAnnotations(title="Locate a file", **_READ))
