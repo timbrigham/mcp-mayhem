@@ -137,11 +137,11 @@ The model runs on this computer, but whatever client asks for a page receives it
 
 does the same for the pages of a PDF that have no usable text. It also needs `pdftoppm`, from Poppler. The
 text goes to `<scan>.ocr.md` beside the PDF, and the PDF is not changed. In a search such a page is an
-ordinary page of its PDF, with a `caution`, and `searched` counts it in `pdf_pages_read_by_model`. A page
+ordinary page of its PDF, with a `caution` and without a `printed_page`, and `searched` counts it in `pdf_pages_read_by_model`. A page
 that has usable text of its own keeps it. If the PDF is replaced by another file, the old scan text is no
 longer used. The rules above on quoting, on running it again and on copyright hold here too.
 
-Of 626 such pages in 11 papers in English and German, 4 could not be read. On one paper in Persian the
+Of 636 such pages in 12 papers in English and German, 4 could not be read. On one paper in Persian the
 model failed on most pages and wrote nonsense on another, so look at the `.ocr.md` file before you rely on
 it for a script other than Latin, and delete the file if it is nonsense.
 

@@ -301,12 +301,12 @@ class Papers:
         return s.st_size, s.st_mtime_ns
 
     def _scan_pages(self, pdf: Path, sha: str) -> tuple[dict[int, str], str]:
-        """({page: text read by a model}, digest of that), or ({}, "") without any."""
+        """({page: text read by a model}, digest of that and of how it is used), or ({}, "") without any."""
         try:
             texts = ocr.pdf_texts(self._scan_text(pdf).read_text(encoding="utf-8"), sha)
         except (OSError, ValueError, KeyError):
             texts = {}
-        return texts, hashlib.sha256(json.dumps(sorted(texts.items())).encode()
+        return texts, hashlib.sha256(json.dumps([2, sorted(texts.items())]).encode()
                                      ).hexdigest()[:16] if texts else ""
 
     def _pdf_pages(self, data: bytes, sha: str) -> list[str]:
@@ -402,17 +402,20 @@ class Papers:
                                     EXTRACT_VERSION, self.pdftotext if pdf else "text",
                                     " | scan " + d["scan"] if d.get("scan") else ""),
                                 _now())).lastrowid
-            nums = (printed_numbers(d["pages"]) if pdf else
+            # A model leaves the page header out, so a number at the edge of its text is something
+            # else. Measured 2026-12-25: page 624 of a journal was given as 2, from an equation.
+            model = d.get("by_model", ())
+            nums = (printed_numbers(["" if n in model else p for n, p in enumerate(d["pages"], 1)])
+                    if pdf else
                     d.get("labels") or [None] * len(d["pages"]))
             texts, alts = [], [Path(d["path"]).stem]
             for n, (raw, num) in enumerate(zip(d["pages"], nums), 1):
                 text = join_lines(raw)
                 alt = " zqzq ".join(x for x in (raw if text != raw else "", names_of(text)) if x)
-                model = n in d.get("by_model", ())
                 uid = c.execute("INSERT INTO units(doc_id, n, printed, flag, by_model) "
                                 "VALUES(?,?,?,?,?)",
-                                (doc, n, num, None if model else page_flag(raw) if pdf else
-                                 d["flags"][n - 1] if "flags" in d else None, model)).lastrowid
+                                (doc, n, num, None if n in model else page_flag(raw) if pdf else
+                                 d["flags"][n - 1] if "flags" in d else None, n in model)).lastrowid
                 c.execute("INSERT INTO words(rowid, text, alt) VALUES(?,?,?)", (uid, text, alt))
                 texts.append(text)
                 alts.append(alt)

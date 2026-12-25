@@ -386,6 +386,15 @@ def test_a_scanned_page_read_by_a_model_is_a_page_of_its_pdf(lib):
     assert ix.search("corrected")["searched"]["pdf_pages_unreadable"] == {"little_text": 3}
 
 
+def test_a_page_read_by_a_model_gets_no_printed_number(lib):
+    lib.put("s.pdf", *["%d\nown%s" % (n, FILL) for n in (11, 12, 13)], "", "", "")
+    _scan_text(lib, "s.pdf", p4="14\nneedle", p5="15\nneedle", p6="16\nneedle")
+    ix = lib.open()
+    assert ix.search("needle")["total"] == 3
+    assert not [x for x in ix.search("needle")["results"] if "printed_page" in x]
+    assert {x["printed_page"] for x in ix.search("own")["results"]} == {"11", "12", "13"}
+
+
 def test_scan_text_of_other_bytes_is_not_used(lib):
     lib.put("s.pdf", "", "")
     _scan_text(lib, "s.pdf", p1="needle")
