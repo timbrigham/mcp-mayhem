@@ -180,7 +180,8 @@ async def search_papers(query: str, within: Literal["page", "paper"] = "page",
     are joined. The text is extracted by program, so open the page before quoting it.
 
     NOT FOUND: quote `searched`. It counts papers and pages, and pages that cannot be searched
-    (`little_text`: scans and nearly blank pages; `garbled`: unusable letters, or mostly formulas).
+    (`little_text`: scans and nearly blank pages; `garbled`: unusable letters, or mostly formulas),
+    and photographed pages the model could not read (`not_read`).
     On zero results it names the papers with more than half their pages like that, and counts the
     others that have some; papers(unreadable_only=true) lists every such page. `file_types_not_searched` counts the rest, such as images."""
     return await _guard("search", query, of=papers_index, within=within, path_glob=path_glob,

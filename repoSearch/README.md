@@ -104,7 +104,8 @@ reads the `.jpg` and `.png` photos in one folder with the `glm-ocr` model, run b
 [Ollama](https://ollama.com/) on this computer, and writes the text to `OCR.md` in that folder. It
 needs Pillow. It is a separate command, so the server itself still never writes to a paper folder. It
 changes no other file, and leaves an `OCR.md` that it did not write alone. Run again, it reads only new
-or changed photos.
+or changed photos, and the ones it could not read before. A page that could not be read is listed as
+`not_read` by `papers(unreadable_only=true)`.
 
 The printed page comes from the photo's name (`p041_topic.jpg`), else from a table row
 `| file | page |` in the folder's `INDEX.md`, else it is the file name. All photos of one page make one

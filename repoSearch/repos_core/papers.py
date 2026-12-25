@@ -329,8 +329,9 @@ class Papers:
                     text = html_text(text)
                 if text.startswith(ocr.MARK):
                     got = ocr.pages_of(text)
-                    out.update(kind="photos", pages=[clean(t) for _, t in got],
-                               labels=[k for k, _ in got])
+                    out.update(kind="photos", pages=[clean(t) for _, t, _ in got],
+                               labels=[k for k, _, _ in got],
+                               flags=[None if ok else "not_read" for _, _, ok in got])
                     return out
                 lines = text.replace("\r\n", "\n").split("\n")
                 pages = ["\n".join(lines[k:k + SPLIT_LINES])
@@ -362,7 +363,8 @@ class Papers:
                 text = join_lines(raw)
                 alt = " zqzq ".join(x for x in (raw if text != raw else "", names_of(text)) if x)
                 uid = c.execute("INSERT INTO units(doc_id, n, printed, flag) VALUES(?,?,?,?)",
-                                (doc, n, num, page_flag(raw) if pdf else None)).lastrowid
+                                (doc, n, num, page_flag(raw) if pdf else
+                                 d["flags"][n - 1] if "flags" in d else None)).lastrowid
                 c.execute("INSERT INTO words(rowid, text, alt) VALUES(?,?,?)", (uid, text, alt))
                 texts.append(text)
                 alts.append(alt)
@@ -474,8 +476,8 @@ class Papers:
     def _searched(self, c, path_glob: Optional[str], full: bool) -> dict:
         docs, files = c.execute("SELECT (SELECT count(*) FROM sel), (SELECT count(*) FROM files f "
                                 "JOIN sel ON sel.id=f.doc_id)").fetchone()
-        photos = c.execute("SELECT count(*) FROM units u JOIN sel ON sel.id=u.doc_id JOIN docs d "
-                           "ON d.id=u.doc_id WHERE d.kind='photos'").fetchone()[0]
+        photos, unread = c.execute("SELECT count(*), count(u.flag) FROM units u JOIN sel ON sel.id=u.doc_id JOIN docs d "
+                           "ON d.id=u.doc_id WHERE d.kind='photos'").fetchone()
         flags = dict(c.execute("SELECT coalesce(u.flag, ''), count(*) FROM units u JOIN sel ON "
                                "sel.id=u.doc_id JOIN docs d ON d.id=u.doc_id WHERE d.kind='pdf' "
                                "GROUP BY 1"))
@@ -488,6 +490,7 @@ class Papers:
         out = {"folders": [n for n, _ in self.roots], "papers": docs - len(
                    {f["sha256"] for f in failed if f["sha256"]}), "files": files,
                "pdf_pages": sum(flags.values()), "photographed_pages": photos,
+               "photographed_pages_not_read": unread,
                "pdf_pages_unreadable": {k: v for k, v in flags.items() if k},
                "papers_not_read": failed, "file_types_not_searched": other,
                "extensions": list(EXTENSIONS), "checked_at": self._checked,
@@ -540,7 +543,7 @@ class Papers:
     def _page(kind: str, n: int, printed: Optional[str], flag: Optional[str], text: str) -> dict:
         if kind == "photos":
             return {"page": n, "printed_page": printed, "photos": _PHOTO.findall(text),
-                    "caution": PHOTO_CAUTION}
+                    "caution": PHOTO_CAUTION, **({"unreadable": flag} if flag else {})}
         if kind == "text":
             return {"part": n, "lines": "%d-%d" % ((n - 1) * SPLIT_LINES + 1, n * SPLIT_LINES)}
         out: dict = {"page": n}
@@ -629,7 +632,7 @@ class Papers:
                 r = self._paper(c, d)
                 b = bad.get(r["paper"])
                 if b:
-                    r["unreadable_pages"] = {k: v for k, v in b.items() if k in ("little_text", "garbled")}
+                    r["unreadable_pages"] = {k: v for k, v in b.items() if k in ("little_text", "garbled", "not_read")}
                 out.append(r)
             searched = self._searched(c, path_glob, full=False)
         return {"total": len(docs), "returned": len(out), "offset": offset,

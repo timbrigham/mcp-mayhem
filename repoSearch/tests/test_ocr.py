@@ -66,7 +66,12 @@ def test_one_unreadable_photo_is_reported_and_the_rest_are_saved(folder):
             raise RuntimeError("no")
         return "ok\n<!-- photo {} -->\nmore"      # text that imitates a section mark
     assert run(folder, "T", read, "m@1") == ["p042.jpg: no"]
-    assert len(parse((folder / "OCR.md").read_text(encoding="utf-8"))) == 2
+    got = parse((folder / "OCR.md").read_text(encoding="utf-8"))
+    assert [(s["file"], s.get("not_read")) for s in got] == [
+        ("p041_a.jpg", None), ("p041_a_retake.jpg", None), ("p042.jpg", "no")]
+    assert ocr.pages_of(ocr.render("T", got))[1] == ("42", "[photo: p042.jpg]\n", False)
+    calls = []                                      # it is tried again next time
+    assert run(folder, "T", _reader(calls), "m@1") == [] and calls == [b"p042.jpg"]
 
 
 def test_a_changed_photo_that_fails_does_not_keep_the_old_text(folder):
@@ -76,8 +81,7 @@ def test_a_changed_photo_that_fails_does_not_keep_the_old_text(folder):
     def fails(data):
         raise RuntimeError("no")
     assert run(folder, "T", fails, "m@1") == ["p042.jpg: no"]
-    assert [s["file"] for s in parse((folder / "OCR.md").read_text(encoding="utf-8"))] == [
-        "p041_a.jpg", "p041_a_retake.jpg"]
+    assert parse((folder / "OCR.md").read_text(encoding="utf-8"))[2]["text"] == ""
 
 
 def test_a_file_it_did_not_write_is_left_alone(folder):
@@ -92,6 +96,13 @@ def test_an_unfinished_answer_is_a_failure_not_a_page(monkeypatch):
     from PIL import Image
     buf = io.BytesIO()
     Image.new("RGB", (8, 8)).save(buf, "PNG")
-    monkeypatch.setattr(ocr, "_ask", lambda *a: {"response": "x x x", "done_reason": "length"})
+    answers = [{"response": "x x x", "done_reason": "length"}] * len(ocr.TRIES)
+    monkeypatch.setattr(ocr, "_ask", lambda *a: answers.pop(0))
     with pytest.raises(RuntimeError, match="did not finish"):
         ocr.read_photo(buf.getvalue())
+    assert not answers                              # every way was tried
+    answers += [{"response": "x x", "done_reason": "length"}, {"response": "ok", "done_reason": "stop"}]
+    assert ocr.read_photo(buf.getvalue()) == "ok"
+    answers += [{"response": "x", "done_reason": "length"}] * 2 + [
+        {"response": "top", "done_reason": "stop"}, {"response": "bottom", "done_reason": "stop"}]
+    assert ocr.read_photo(buf.getvalue()) == "top\n\nbottom"

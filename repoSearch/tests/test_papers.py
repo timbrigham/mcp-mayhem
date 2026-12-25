@@ -333,6 +333,17 @@ def test_photographed_pages_are_one_result_per_page_with_all_its_photos(lib):
     assert "caution" not in ix.search("other")["results"][0]
 
 
+def test_a_photographed_page_that_was_not_read_is_listed(lib):
+    from repos_core import ocr
+    s = {"sha256": "0" * 64, "model": "m@1"}
+    (lib.folder / "OCR.md").write_bytes(ocr.render("B", [
+        {**s, "page": "1", "file": "p1.jpg", "text": "one"},
+        {**s, "page": "2", "file": "p2.jpg", "text": "", "not_read": "stuck"}]).encode())
+    ix = lib.open()
+    assert ix.search("absent")["searched"]["photographed_pages_not_read"] == 1
+    assert ix.papers(unreadable_only=True)["papers"][0]["unreadable_pages"] == {"not_read": "2"}
+
+
 def test_an_ordinary_markdown_file_is_still_read_in_parts(lib):
     (lib.folder / "OCR.md").write_text("notes\nneedle", encoding="utf-8")
     assert lib.open().search("needle")["results"][0]["lines"] == "1-200"

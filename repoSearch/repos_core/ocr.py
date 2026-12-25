@@ -33,6 +33,11 @@ MODEL = "glm-ocr"
 HOST = "http://127.0.0.1:11434"
 PHOTO_EXT = (".jpg", ".jpeg", ".png")
 SIDE = 2000
+# What is sent, in the order tried: (longest side, [(top, bottom) of each part]). On 10 of 213
+# photos (2026-12-25) the model fell into repeating one line at the first; another size, or the page
+# as two overlapping halves, got 8 of them read. The other 2 are contents pages with dotted lines.
+# A repetition penalty also ends the loop, but it scrambles the wording.
+TRIES = ((SIDE, [(0, 1)]), (1600, [(0, 1)]), (SIDE, [(0, .56), (.46, 1)]))
 MAX_TOKENS = 6000
 _SECTION = re.compile(r"^<!-- photo (\{.*\}) -->$", re.M)
 
@@ -58,17 +63,20 @@ def parse(text: str) -> list[dict]:
                                               else len(text)].strip("\n")} for k, m in enumerate(ms)]
 
 
-def pages_of(text: str) -> list[tuple[str, str]]:
-    """[(printed page, text)] in page order. Retakes of one page become ONE page holding the text
+def pages_of(text: str) -> list[tuple[str, str, bool]]:
+    """[(printed page, text, whether any photo of it was read)] in page order. Retakes of one page become ONE page holding the text
     of each: where a blurred photo reads wrongly, another often reads right."""
     by: dict[str, list[str]] = {}
+    read = set()
     for s in parse(text):
         by.setdefault(s["page"], []).append("[photo: %s]\n%s" % (s["file"], s["text"]))
+        if "not_read" not in s:
+            read.add(s["page"])
 
     def order(label: str):
         m = re.match(r"\d+", label)
         return (1, int(m[0]), label) if m else (0, 0, label)
-    return [(k, "\n\n".join(by[k])) for k in sorted(by, key=order)]
+    return [(k, "\n\n".join(by[k]), k in read) for k in sorted(by, key=order)]
 
 
 def render(title: str, sections: list[dict]) -> str:
@@ -77,7 +85,7 @@ def render(title: str, sections: list[dict]) -> str:
            "missing even where the text reads well, and lines of the facing page can be mixed in.",
            "Check the photo named above each section.", ""]
     for s in sections:
-        head = {k: s[k] for k in ("page", "file", "sha256", "model")}
+        head = {k: s[k] for k in ("page", "file", "sha256", "model", "not_read") if k in s}
         out += ["<!-- photo %s -->" % json.dumps(head, ensure_ascii=False),
                 s["text"].replace("<!--", "<! --"), ""]
     return "\n".join(out)
@@ -100,14 +108,25 @@ def model_id() -> str:
 def read_photo(data: bytes) -> str:
     from PIL import Image, ImageOps
     im = ImageOps.exif_transpose(Image.open(io.BytesIO(data))).convert("RGB")
-    im.thumbnail((SIDE, SIDE))
+    last = None
+    for side, parts in TRIES:
+        try:
+            return "\n\n".join(_read_part(im, side, *p) for p in parts)
+        except (RuntimeError, OSError) as exc:      # OSError: Ollama itself stopped the loop
+            last = exc
+    raise last
+
+
+def _read_part(im, side: int, top: float, bottom: float) -> str:
+    im = im.crop((0, int(im.height * top), im.width, int(im.height * bottom)))
+    im.thumbnail((side, side))
     buf = io.BytesIO()
     im.save(buf, "JPEG", quality=92)
     r = _ask("/api/generate", {
         "model": MODEL, "prompt": "Text Recognition:", "stream": False,
         "images": [base64.b64encode(buf.getvalue()).decode()],
         "options": {"num_ctx": 16384, "num_predict": MAX_TOKENS, "temperature": 0}})
-    if r.get("done_reason") != "stop":              # it can fall into repeating one line for ever
+    if r.get("done_reason") != "stop":
         raise RuntimeError("the model did not finish the page (%s)" % r.get("done_reason"))
     return r["response"]
 
@@ -123,7 +142,8 @@ def run(folder: Path, title: str, reader=read_photo, model: str | None = None) -
     index = folder / "INDEX.md"
     labels = page_labels(names, index.read_text(encoding="utf-8") if index.exists() else "")
     model = model or model_id()
-    held = {s["sha256"]: s for s in parse(old) if s["model"] == model}
+    held = {s["sha256"]: s for s in parse(old)
+            if s["model"] == model and "not_read" not in s}
     done, failed = {}, []
 
     def save():
@@ -142,6 +162,10 @@ def run(folder: Path, title: str, reader=read_photo, model: str | None = None) -
             except Exception as exc:                # noqa: BLE001 - one bad photo, not the job
                 failed.append("%s: %s" % (n, exc))
                 print("FAILED", failed[-1], flush=True)
+                # Kept as a page without text, so the index can say that it was not read.
+                done[n] = {"page": labels[n], "file": n, "sha256": sha, "model": model,
+                           "not_read": str(exc)[:200], "text": ""}
+                save()
                 continue
             print("%s %d/%d %s" % (datetime.now(timezone.utc).strftime("%H:%M:%SZ"), k,
                                    len(names), n), flush=True)
