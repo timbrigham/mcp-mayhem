@@ -90,13 +90,15 @@ def test_not_found_lists_the_pages_no_search_can_see(lib):
     (lib.folder / "photo.jpg").write_bytes(b"x")
     p = lib.open()
     s = p.search("absentword")["searched"]
-    assert s["unreadable_pages"] == [{"paper": "scan.pdf", "pages": 3, "little_text": "1-3"},
-                                     {"paper": "mixed.pdf", "pages": 4, "garbled": "2",
-                                      "little_text": "3"}]
+    assert s["mostly_unreadable"] == [{"paper": "scan.pdf", "pages": 3, "little_text": "1-3"}]
+    assert s["papers_with_some_unreadable_pages"] == 1          # mixed.pdf: exactly half
+    full = {x["paper"]: x["unreadable_pages"] for x in p.papers(unreadable_only=True)["papers"]}
+    assert full == {"scan.pdf": {"little_text": "1-3"},
+                    "mixed.pdf": {"garbled": "2", "little_text": "3"}}
     assert s["papers"] == 3 and s["pdf_pages"] == 8
     assert s["pdf_pages_unreadable"] == {"little_text": 4, "garbled": 1}
     assert s["file_types_not_searched"] == {".jpg": 1}
-    assert "unreadable_pages" not in p.search("good")["searched"]
+    assert "mostly_unreadable" not in p.search("good")["searched"]
 
 
 def test_a_paper_that_cannot_be_read_is_named_and_the_answer_is_not_complete(lib):

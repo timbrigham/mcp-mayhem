@@ -64,7 +64,7 @@ one result, with the total number of places and the first 20 of them.
 | `add_versions(items)` | queue versions to fetch and index. The only tool that changes the repository index |
 | `search_papers(query, within, path_glob, limit, offset)` | pages of papers (or whole papers) holding the words, with an excerpt |
 | `read_paper(paper, page, pages)` | extracted text of up to 10 pages |
-| `papers(path_glob, limit, offset)` | which papers are held, and which of their pages cannot be searched |
+| `papers(path_glob, unreadable_only, limit, offset)` | which papers are held, and which of their pages cannot be searched |
 | `search_all(query, limit)` | `search_papers` and `search` at once, in two sections |
 
 ## Papers
@@ -88,8 +88,9 @@ are one paper.
 **Not found.** `searched` counts the papers and pages, and gives a digest that is equal for two searches
 over the same contents. It also says what no search can see: pages with little text (scans, or nearly
 blank), pages where few whole words came out (`garbled`: unusable fonts, or mostly formulas), papers
-that could not be read, and file types that are not searched, such as images. On zero results the
-unreadable pages are listed by paper. `complete` is false while files are unread or a folder cannot be
+that could not be read, and file types that are not searched, such as images. On zero results
+it names the papers with more than half their pages unreadable and counts the others that have some;
+`papers(unreadable_only=true)` lists every such page. `complete` is false while files are unread or a folder cannot be
 listed; it stays true when only single pages are unreadable, so read both.
 
 The extracted text of every paper is stored in `papers.sqlite3` in `REPOSEARCH_HOME`. If the papers are

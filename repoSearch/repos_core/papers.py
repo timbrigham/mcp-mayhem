@@ -483,7 +483,13 @@ class Papers:
         if path_glob:
             out["path_glob"] = path_glob
         if full:
-            out["unreadable_pages"] = self._unreadable(c)
+            bad = self._unreadable(c)
+            # The whole list was 96 papers on every empty answer (2026-12-25), so: the papers a
+            # miss says nothing about, the count of the rest, and where the full list is.
+            out["mostly_unreadable"] = [{k: v for k, v in r.items() if k != "share"}
+                                        for r in bad if r["share"] > .5]
+            out["papers_with_some_unreadable_pages"] = len(bad) - len(out["mostly_unreadable"])
+            out["full_list"] = "papers(unreadable_only=true)"
         return out
 
     @staticmethod
@@ -502,9 +508,9 @@ class Papers:
             by.setdefault(doc, (units, {}))[1].setdefault(flag, []).append(n)
         out = [{"paper": c.execute("SELECT min(path) FROM files WHERE doc_id=?", (d,)).fetchone()[0],
                 "pages": units, **{k: spans(v) for k, v in f.items()},
-                "_share": sum(map(len, f.values())) / units} for d, (units, f) in by.items()]
-        out.sort(key=lambda r: (-r["_share"], r["paper"]))
-        return [{k: v for k, v in r.items() if k != "_share"} for r in out]
+                "share": sum(map(len, f.values())) / units} for d, (units, f) in by.items()]
+        out.sort(key=lambda r: (-r["share"], r["paper"]))
+        return out
 
     def _paper(self, c, doc: int) -> dict:
         folders = dict(self.roots)
@@ -588,7 +594,8 @@ class Papers:
                 return [{**self._page(*r[:4]), "excerpt": excerpt(r[4], query, words)} for r in rows]
         return []                                   # matched on the file name alone
 
-    def papers(self, path_glob: Optional[str] = None, limit: int = 200, offset: int = 0) -> dict:
+    def papers(self, path_glob: Optional[str] = None, unreadable_only: bool = False,
+               limit: int = 200, offset: int = 0) -> dict:
         if not 0 <= limit <= MAX_LISTED or offset < 0:
             raise RepoError("limit %d, offset %d" % (limit, offset),
                             "limit is 0 to %d and offset is 0 or more" % MAX_LISTED)
@@ -600,12 +607,14 @@ class Papers:
             bad = {r["paper"]: r for r in self._unreadable(c)}
             docs = [d for (d,) in c.execute("SELECT s.id FROM sel s JOIN files f ON f.doc_id=s.id "
                                             "GROUP BY s.id ORDER BY min(f.path)")]
+            if unreadable_only:
+                docs = [d for d in docs if self._paper(c, d)["paper"] in bad]
             out = []
             for d in docs[offset:offset + limit]:
                 r = self._paper(c, d)
                 b = bad.get(r["paper"])
                 if b:
-                    r["unreadable_pages"] = {k: v for k, v in b.items() if k not in ("paper", "pages")}
+                    r["unreadable_pages"] = {k: v for k, v in b.items() if k in ("little_text", "garbled")}
                 out.append(r)
             searched = self._searched(c, path_glob, full=False)
         return {"total": len(docs), "returned": len(out), "offset": offset,

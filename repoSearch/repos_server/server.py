@@ -67,7 +67,7 @@ versions of public git repositories, and local papers (PDFs, saved web pages and
 PAPERS: search_papers(query) gives the paper, the page and an excerpt. within='paper' lets the
 words fall on different pages and also searches file names. The text is extracted by program: it
 finds the page, and the page itself is the evidence. Words and names work, formulas mostly do not.
-On zero results `searched.unreadable_pages` lists the pages no search can see (scans, broken fonts).
+On zero results `searched.mostly_unreadable` names the papers no search can see (scans, broken fonts).
 
 REPOSITORIES. Several versions of one repository sit side by side. Everything is identified by
 repo + full commit id + path, and by the file's git blob id.
@@ -178,8 +178,9 @@ async def search_papers(query: str, within: Literal["page", "paper"] = "page",
     are joined. The text is extracted by program, so open the page before quoting it.
 
     NOT FOUND: quote `searched`. It counts papers and pages, and pages that cannot be searched
-    (`little_text`: scans and nearly blank pages; `garbled`: unusable letters, or mostly formulas),
-    listed by paper on zero results. `file_types_not_searched` counts the rest, such as images."""
+    (`little_text`: scans and nearly blank pages; `garbled`: unusable letters, or mostly formulas).
+    On zero results it names the papers with more than half their pages like that, and counts the
+    others that have some; papers(unreadable_only=true) lists every such page. `file_types_not_searched` counts the rest, such as images."""
     return await _guard("search", query, of=papers_index, within=within, path_glob=path_glob,
                         limit=limit, offset=offset)
 
@@ -194,11 +195,13 @@ async def read_paper(paper: str, page: int, pages: int = 1) -> PaperReadResult:
 
 
 @mcp.tool(title="List papers", annotations=ToolAnnotations(title="List papers", **_READ))
-async def papers(path_glob: Optional[str] = None, limit: int = 200,
-                 offset: int = 0) -> PapersResult:
+async def papers(path_glob: Optional[str] = None, unreadable_only: bool = False,
+                 limit: int = 200, offset: int = 0) -> PapersResult:
     """The papers held, by path: file, sha256, number of pages, other files with the same bytes,
-    and which pages cannot be searched. `path_glob` as in search_papers()."""
-    return await _guard("papers", of=papers_index, path_glob=path_glob, limit=limit, offset=offset)
+    and which pages cannot be searched. `path_glob` as in search_papers(). `unreadable_only` keeps
+    the papers that have such pages."""
+    return await _guard("papers", of=papers_index, path_glob=path_glob,
+                        unreadable_only=unreadable_only, limit=limit, offset=offset)
 
 
 @mcp.tool(title="Search repositories", annotations=ToolAnnotations(title="Search repositories", **_READ))
