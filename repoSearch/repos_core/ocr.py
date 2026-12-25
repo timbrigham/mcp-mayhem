@@ -2,15 +2,15 @@
 
     python -m repos_core.ocr <folder with .jpg/.png photos> --title "Author, Title (year)"
 
-Writes OCR.md in that folder and changes nothing else. Needs Pillow, and Ollama running on this host
+Writes OCR.md in that folder and changes none of your other files. Needs Pillow, and Ollama running on this host
 with the glm-ocr model. The paper index picks the file up like any other and gives results by page.
-Run it again after adding photos: only new or changed ones are read, because each section carries
-the SHA-256 of its photo.
+Run it again after adding photos: it reads the new and changed ones (each section carries the SHA-256
+of its photo) and those it could not read before. After an update of the model it reads every photo.
 
 ⚠ THE TEXT IS FOR FINDING A PAGE, NEVER FOR QUOTING IT. Measured 2026-12-25 on 12 phone photos: on
-sharp ones the prose is close to word-perfect, but on blurred ones the model writes a plausible
-wrong word ("manipulate" for "duplicate") instead of a visibly broken one, gets formulas wrong in
-ways that look right, and leaves sentences out without a mark.
+sharp ones the prose is close to word-perfect, and on blurred ones the model writes a plausible wrong
+word ("manipulate" for "duplicate") instead of a visibly broken one. On both it gets formulas wrong in
+ways that look right, and can leave sentences out without a mark.
 """
 
 from __future__ import annotations
@@ -32,6 +32,7 @@ NAME = "OCR.md"
 MODEL = "glm-ocr"
 HOST = "http://127.0.0.1:11434"
 PHOTO_EXT = (".jpg", ".jpeg", ".png")
+OTHER_IMAGE_EXT = (".heic", ".heif", ".tif", ".tiff", ".webp")     # not read, but said out loud
 SIDE = 2000
 # What is sent, in the order tried: (longest side, [(top, bottom) of each part]). On 10 of 213
 # photos (2026-12-25) the model fell into repeating one line at the first; another size, or the page
@@ -64,12 +65,14 @@ def parse(text: str) -> list[dict]:
 
 
 def pages_of(text: str) -> list[tuple[str, str, bool]]:
-    """[(printed page, text, whether any photo of it was read)] in page order. Retakes of one page become ONE page holding the text
-    of each: where a blurred photo reads wrongly, another often reads right."""
+    """[(printed page, text, whether any photo of it was read)] in page order. Retakes of one page
+    become ONE page holding the text of each: where a blurred photo reads wrongly, another can read
+    right. A photo that was not read is marked beside its name."""
     by: dict[str, list[str]] = {}
     read = set()
     for s in parse(text):
-        by.setdefault(s["page"], []).append("[photo: %s]\n%s" % (s["file"], s["text"]))
+        by.setdefault(s["page"], []).append("[photo: %s%s]\n%s" % (
+            s["file"], " (not read)" if "not_read" in s else "", s["text"]))
         if "not_read" not in s:
             read.add(s["page"])
 
@@ -99,7 +102,11 @@ def _ask(path: str, body: dict | None = None) -> dict:
 
 
 def model_id() -> str:
-    for m in _ask("/api/tags")["models"]:
+    try:
+        models = _ask("/api/tags")["models"]
+    except OSError as exc:
+        raise SystemExit("Ollama did not answer at %s: start it and run this again (%s)" % (HOST, exc))
+    for m in models:
         if m["name"].split(":")[0] == MODEL:
             return "%s@%s" % (m["name"], m["digest"][:12])
     raise SystemExit("Ollama does not have %s: run `ollama pull %s`" % (MODEL, MODEL))
@@ -139,39 +146,42 @@ def run(folder: Path, title: str, reader=read_photo, model: str | None = None) -
     if old and not old.startswith(MARK):
         raise SystemExit("%s was not written by this program: left alone" % target)
     names = sorted(p.name for p in folder.iterdir() if p.suffix.lower() in PHOTO_EXT)
+    skipped = [p.name for p in folder.iterdir() if p.suffix.lower() in OTHER_IMAGE_EXT]
+    if skipped:
+        print("SKIPPED %d image(s) of other types, such as %s: save them as .jpg"
+              % (len(skipped), sorted(skipped)[0]), flush=True)
+    if not names:           # moved photos must not empty the text already read from them
+        raise SystemExit("no .jpg or .png photos in %s: nothing was changed" % folder)
     index = folder / "INDEX.md"
     labels = page_labels(names, index.read_text(encoding="utf-8") if index.exists() else "")
     model = model or model_id()
-    held = {s["sha256"]: s for s in parse(old)
-            if s["model"] == model and "not_read" not in s}
-    done, failed = {}, []
+    held = {s["sha256"]: s for s in parse(old) if "not_read" not in s}
+    sha = {n: hashlib.sha256((folder / n).read_bytes()).hexdigest() for n in names}
+    # Text already read from these exact bytes stays until something replaces it, also when the
+    # model has changed since: a stopped job, or a new model that fails, must not lose it.
+    done = {n: {**held[sha[n]], "page": labels[n], "file": n} for n in names if sha[n] in held}
+    failed = []
 
     def save():
-        # Sections not reached yet are carried along, so stopping the job never loses one.
-        rest = {s["file"]: s for s in held.values() if s["file"] in labels}
-        tmp = target.with_suffix(".tmp")
-        tmp.write_bytes(render(title, [v for _, v in sorted({**rest, **done}.items())]).encode())
+        tmp = target.with_name(NAME + ".partial")
+        tmp.write_bytes(render(title, [done[n] for n in sorted(done)]).encode())
         os.replace(tmp, target)
     for k, n in enumerate(names, 1):
+        if n in done and done[n]["model"] == model:
+            continue
         data = (folder / n).read_bytes()
-        sha = hashlib.sha256(data).hexdigest()
-        text = held[sha]["text"] if sha in held else None
-        if text is None:
-            try:
-                text = reader(data)
-            except Exception as exc:                # noqa: BLE001 - one bad photo, not the job
-                failed.append("%s: %s" % (n, exc))
-                print("FAILED", failed[-1], flush=True)
-                # Kept as a page without text, so the index can say that it was not read.
-                done[n] = {"page": labels[n], "file": n, "sha256": sha, "model": model,
-                           "not_read": str(exc)[:200], "text": ""}
-                save()
-                continue
+        new = {"page": labels[n], "file": n, "sha256": hashlib.sha256(data).hexdigest(),
+               "model": model}
+        try:
+            done[n] = {**new, "text": reader(data)}
             print("%s %d/%d %s" % (datetime.now(timezone.utc).strftime("%H:%M:%SZ"), k,
                                    len(names), n), flush=True)
-        done[n] = {"page": labels[n], "file": n, "sha256": sha, "model": model, "text": text}
-        if sha not in held:
-            save()
+        except Exception as exc:                    # noqa: BLE001 - one bad photo, not the job
+            failed.append("%s: %s" % (n, exc))
+            print("FAILED", failed[-1], flush=True)
+            # Kept as a page without text, so the index can say that it was not read.
+            done.setdefault(n, {**new, "not_read": str(exc)[:200], "text": ""})
+        save()
     save()
     return failed
 

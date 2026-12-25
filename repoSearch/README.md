@@ -18,7 +18,8 @@ repository can be held side by side.
 Needs Python 3.11 or later, `git` on the path, and the `mcp` package; for PDFs also `pdftotext`, from
 [Poppler](https://poppler.freedesktop.org/). From this folder:
 
-    python -m pytest -q                 # needs pytest; uses a local git repository, no network
+    python -m pip install "mcp>=1.27,<2" pytest pillow
+    python -m pytest -q                 # uses a local git repository, no network
     python -m repos_server.server       # http://127.0.0.1:8018/mcp, this host only
 
 Connect an MCP client, call `add_versions`, and search once `status()` shows it done:
@@ -28,8 +29,8 @@ Connect an MCP client, call `add_versions`, and search once `status()` shows it 
     find_declaration(name="shift", match="suffix")
     search_lines(query="shift", pattern="^theorem .*shift")
 
-For papers, copy `papers.sample.json` to `papers.json` in `REPOSEARCH_HOME`, name your folders in it, and
-restart the server:
+For papers, copy `papers.sample.json` to `papers.json` in `REPOSEARCH_HOME` (default `~/repoSearch`), name your
+folders in it, and restart the server:
 
     search_papers(query="\"closure ordinal\"")
     search_all(query="closure ordinal")
@@ -69,16 +70,16 @@ one result, with the total number of places and the first 20 of them.
 
 ## Papers
 
-`papers.json` names the folders. They are searched with their subfolders and never written to. A file
-added, changed or deleted is picked up by the next search, or within about a minute. It is recognized
-by its size and time stamp, then identified by the SHA-256 of its contents, so two copies of one file
-are one paper.
+`papers.json` names the folders. They are searched with their subfolders, and the server never writes to
+them. A file added, changed or deleted is picked up by the next search, or within about a minute. It is
+recognized by its size and time stamp, then identified by the SHA-256 of its contents, so two copies of
+one file are one paper.
 
 - **Pages.** A result gives `page`, the position in the PDF. `printed_page` is added only when a number
   stands at the top or bottom of the page and fits the pages around it.
-- **Extracted text finds the page; it is not evidence of what the page says.** Words and names come out
-  well. Formulas mostly do not, and older scans can have recognition errors in their text. Open the
-  page before quoting it.
+- **Extracted text finds the page; it is not evidence of what the page says.** Formulas can be lost or
+  changed, and the text stored in an older scan can have recognition errors. Open the page before
+  quoting it.
 - **Matching** is as for repositories, by page. Words split at a line end are joined, and also matched
   as printed. With `within="paper"` the words may stand on different pages or in the file name; use it
   too for a phrase that may run over a page end.
@@ -90,31 +91,42 @@ over the same contents. It also says what no search can see: pages with little t
 blank), pages where few whole words came out (`garbled`: unusable fonts, or mostly formulas), papers
 that could not be read, and file types that are not searched, such as images. On zero results
 it names the papers with more than half their pages unreadable and counts the others that have some;
-`papers(unreadable_only=true)` lists every such page. `complete` is false while files are unread or a folder cannot be
-listed; it stays true when only single pages are unreadable, so read both.
+`papers(unreadable_only=true)` lists every such page. `complete` is false while files are unread or a
+folder cannot be listed; it stays true when only single pages are unreadable, so read both.
 
 The extracted text of every paper is stored in `papers.sqlite3` in `REPOSEARCH_HOME`. If the papers are
 under copyright, keep that folder private.
 
 ### Photographed pages
 
+    ollama pull glm-ocr
     python -m repos_core.ocr <folder of photos> --title "Author, Title (year)"
 
-reads the `.jpg` and `.png` photos in one folder with the `glm-ocr` model, run by
-[Ollama](https://ollama.com/) on this computer, and writes the text to `OCR.md` in that folder. It
-needs Pillow. It is a separate command, so the server itself still never writes to a paper folder. It
-changes no other file, and leaves an `OCR.md` that it did not write alone. Run again, it reads only new
-or changed photos, and the ones it could not read before. A page that could not be read is listed as
-`not_read` by `papers(unreadable_only=true)`.
+Run from this folder, with [Ollama](https://ollama.com/) running, the second command reads the `.jpg` and
+`.png` photos in one folder with the `glm-ocr` model on this computer, and writes the text to `OCR.md`
+in that folder. It needs Pillow. For the pages to be searchable, the folder must be one that
+`papers.json` names, or a subfolder of one. Photos of other types, such as `.heic`, are skipped with a message.
+
+It changes none of your other files, and leaves an `OCR.md` that it did not write alone. Run again, it
+reads only new or changed photos, and the ones it could not read before. After an update of the model it
+reads every photo again and replaces the text of each one it can read, including corrections made by
+hand. The text of a photo that is no longer in the folder is dropped, unless no photos are left at all.
+
+A page that could not be read is listed as `not_read` by `papers(unreadable_only=true)`. When only some
+photos of a page could not be read, results mark those as `(not read)`.
 
 The printed page comes from the photo's name (`p041_topic.jpg`), else from a table row
 `| file | page |` in the folder's `INDEX.md`, else it is the file name. All photos of one page make one
-result, which names them in `photos`.
+result, which names them in `photos`; there `page` is only the position within `OCR.md`.
 
 **Never quote this text.** In a trial on 12 phone photos, the prose from sharp ones was close to
 word-perfect. On blurred ones the model wrote plausible wrong words, and it also got formulas wrong in
-ways that look right, left sentences out without a mark, and mixed in lines of the facing page. Each
-result carries a `caution` saying so; the photo is what to read.
+ways that look right, left sentences out without a mark, and mixed in lines of the facing page. Each page
+found carries a `caution` saying not to quote it; the photo is what to read. In a run over 213 photos, 2
+could not be read at all.
+
+`OCR.md` is a plain-text copy of the pages. If the book is under copyright, keep that folder private too.
+The model runs on this computer, but whatever client asks for a page receives its text.
 
 ## Copies
 
@@ -180,8 +192,8 @@ characters.
 
 ## What "not found" covers
 
-For repositories, every search answer, from `search`, `find_declaration` and `search_lines`, carries `searched`: versions,
-files searched, and files not searched with the reason (for `find_declaration`, only files in its four
+For repositories, every search answer, from `search`, `find_declaration` and `search_lines`, carries
+`searched`: versions, files searched, and files not searched with the reason (for `find_declaration`, only files in its four
 languages count as searched). On zero results it lists every `repo@commit`. An unknown repository or
 commit is a refusal, never an empty list, and `complete: false` means versions are still queued or, from
 the two file-reading tools, that a file was not read. It says nothing about any other repository or

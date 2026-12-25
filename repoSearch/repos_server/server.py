@@ -66,8 +66,9 @@ versions of public git repositories, and local papers (PDFs, saved web pages and
 "HAS ANYONE DONE THIS?": search_all(query) asks both and answers in two sections.
 PAPERS: search_papers(query) gives the paper, the page and an excerpt. within='paper' lets the
 words fall on different pages and also searches file names. The text is extracted by program: it
-finds the page, and the page itself is the evidence. Words and names work, formulas mostly do not.
-On zero results `searched.mostly_unreadable` names the papers no search can see (scans, broken fonts).
+finds the page, and the page itself is the evidence. Formulas can be lost or changed.
+On zero results `searched.mostly_unreadable` names the papers with more than half their pages
+unreadable (scans, broken fonts); `papers_not_read` counts those that could not be read at all.
 
 REPOSITORIES. Several versions of one repository sit side by side. Everything is identified by
 repo + full commit id + path, and by the file's git blob id.

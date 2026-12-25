@@ -1,6 +1,5 @@
 {
-  "_comment": "SAMPLE. Copy to papers.json in REPOSEARCH_HOME (default ~/repoSearch) and set real folders. The real file stays OUT of this public repo. The folders are read, never written to. pdftotext is optional: without it, the first pdftotext on the path is used. Restart the server after a change.",
-  "pdftotext": "C:\\path\\to\\poppler\\Library\\bin\\pdftotext.exe",
+  "_comment": "SAMPLE. Copy to papers.json in REPOSEARCH_HOME (default ~/repoSearch) and set real folders. The real file stays OUT of this public repo. The folders are read, never written to. If pdftotext is not on the path, add a key \"pdftotext\" with its full path. Restart the server after a change.",
   "roots": [
     {"name": "papers", "path": "C:\\path\\to\\papers"}
   ]

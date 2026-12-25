@@ -1,12 +1,12 @@
 """The paper index: PDFs and text files in local folders, searchable by page.
 
-Kept apart from the repository index on purpose (Tim, 2026-12-25: one server, two indexes). A
+Kept apart from the repository index on purpose: one server, two indexes. A
 repository file is identified by repo + commit + path and can be fetched again; a paper is
 identified by the SHA-256 of its bytes and the file on disk is the only copy. So: its own
-database, its own writer thread, its own statement of what was searched.
+database, its own background thread, its own statement of what was searched.
 
 What is stored is text EXTRACTED from a page. It finds pages; it is not evidence of what one says.
-The folders are never written to.
+This module never writes to the folders.
 """
 
 from __future__ import annotations
@@ -68,8 +68,9 @@ _ODD_LETTER = re.compile("[\ufb00-\ufb06\U0001d400-\U0001d7ff]")
 _BREAK = re.compile(r"([^\W\d_])[-\u2010\u00ad][ \t]*\n[ \t]*(?=[^\W\d_])")
 _LONG_WORD = re.compile(r"[^\W\d_]{3,}")
 _PHOTO = re.compile(r"^\[photo: (.+)\]$", re.M)
-PHOTO_CAUTION = ("read from a photo by a model: words, formulas and page numbers can be wrong or "
-                 "missing where the text looks right, so check the photo")
+PHOTO_CAUTION = ("read from a photo by a model, never to be quoted: words, formulas and page numbers "
+                 "can be wrong or missing where the text looks right, and lines of the facing page "
+                 "can be mixed in, so check the photo")
 _EDGE_NUMBER = re.compile(r"(?<![\w.])\d{1,4}(?![\w.])")
 
 
