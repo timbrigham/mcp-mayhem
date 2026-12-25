@@ -44,6 +44,50 @@ class ScanResult(Result, total=False):
     searched: dict[str, Any]
 
 
+class PaperSearchResult(Result, total=False):
+    query: str
+    within: str
+    total: int
+    papers: int
+    returned: int
+    offset: int
+    truncated: int
+    results: list[dict[str, Any]]
+    complete: bool
+    incomplete: dict[str, Any]
+    searched: dict[str, Any]
+
+
+class PaperReadResult(Result, total=False):
+    paper: str
+    folder: str
+    file: str
+    sha256: str
+    pages_total: int
+    parts_total: int
+    same_bytes_at: list[str]
+    text_is: str
+    content: list[dict[str, Any]]
+
+
+class PapersResult(Result, total=False):
+    total: int
+    returned: int
+    offset: int
+    truncated: int
+    papers: list[dict[str, Any]]
+    complete: bool
+    incomplete: dict[str, Any]
+    searched: dict[str, Any]
+
+
+class AllResult(Result, total=False):
+    query: str
+    complete: bool
+    papers: dict[str, Any]
+    repositories: dict[str, Any]
+
+
 class LocateResult(Result, total=False):
     blob: str
     bytes: int | None
@@ -102,6 +146,7 @@ class StatusResult(Result, total=False):
     disk_free_bytes: int
     extensions: list[str]
     max_file_bytes: int
+    papers: dict[str, Any]
 
 
 class AddResult(Result, total=False):

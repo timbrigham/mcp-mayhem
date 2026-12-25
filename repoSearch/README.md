@@ -1,9 +1,13 @@
 # repoSearch
 
-An MCP server that searches the text of public GitHub repositories at exact commits. Use it to check
-what a repository said at the version you cited, or whether something already exists in a set of
-repositories. It does not download whole repositories: of the file contents, adding a version fetches
-only the searchable types.
+An MCP server that searches two libraries of references: public GitHub repositories at exact commits,
+and the papers (PDFs, saved web pages, text files) in folders on this machine. Use it to check what a
+source said at the version you cited, or whether something already exists in either library. The two
+have separate indexes and separate answers; `search_all` asks both at once. The repository side comes
+first below; [Papers](#papers) has its own section.
+
+For repositories, it does not download whole repositories: of the file contents, adding a version
+fetches only the searchable types.
 
 It searches proof-assistant sources (Lean, Agda, Rocq, Isabelle, Metamath), TeX, Markdown and plain
 text, not general program code; the exact file types are under Matching. Several versions of one
@@ -11,7 +15,8 @@ repository can be held side by side.
 
 ## Quick start
 
-Needs Python 3.11 or later, `git` on the path, and the `mcp` package. From this folder:
+Needs Python 3.11 or later, `git` on the path, and the `mcp` package; for PDFs also `pdftotext`, from
+[Poppler](https://poppler.freedesktop.org/). From this folder:
 
     python -m pytest -q                 # needs pytest; uses a local git repository, no network
     python -m repos_server.server       # http://127.0.0.1:8018/mcp, this host only
@@ -20,6 +25,14 @@ Connect an MCP client, call `add_versions`, and search once `status()` shows it 
 
     add_versions(items=[{"repo": "owner/name", "ref": "<commit id, branch or tag>"}])
     search(query="\"one sided shift\"")
+    find_declaration(name="shift", match="suffix")
+    search_lines(query="shift", pattern="^theorem .*shift")
+
+For papers, copy `papers.sample.json` to `papers.json` in `REPOSEARCH_HOME`, name your folders in it, and
+restart the server:
+
+    search_papers(query="\"closure ordinal\"")
+    search_all(query="closure ordinal")
 
 [`mcpSupervisor`](../mcpSupervisor/) can keep it running on Windows.
 
@@ -47,8 +60,40 @@ one result, with the total number of places and the first 20 of them.
 | `locate(repo, commit, path)` or `locate(blob)` | where one exact file is held: the total, and up to 200 places |
 | `versions(repo)` | which versions are held, and their labels |
 | `compare(repo, a, b, path_glob)` | which files differ between two versions |
-| `status()` | sizes, queue, failed requests |
-| `add_versions(items)` | queue versions to fetch and index. The only tool that changes the index |
+| `status()` | sizes, queue, failed requests, and the state of the paper index |
+| `add_versions(items)` | queue versions to fetch and index. The only tool that changes the repository index |
+| `search_papers(query, within, path_glob, limit, offset)` | pages of papers (or whole papers) holding the words, with an excerpt |
+| `read_paper(paper, page, pages)` | extracted text of up to 10 pages |
+| `papers(path_glob, limit, offset)` | which papers are held, and which of their pages cannot be searched |
+| `search_all(query, limit)` | `search_papers` and `search` at once, in two sections |
+
+## Papers
+
+`papers.json` names the folders. They are searched with their subfolders and never written to. A file
+added, changed or deleted is picked up by the next search, or within about a minute. It is recognized
+by its size and time stamp, then identified by the SHA-256 of its contents, so two copies of one file
+are one paper.
+
+- **Pages.** A result gives `page`, the position in the PDF. `printed_page` is added only when a number
+  stands at the top or bottom of the page and fits the pages around it.
+- **Extracted text finds the page; it is not evidence of what the page says.** Words and names come out
+  well. Formulas mostly do not, and older scans can have recognition errors in their text. Open the
+  page before quoting it.
+- **Matching** is as for repositories, by page. Words split at a line end are joined, and also matched
+  as printed. With `within="paper"` the words may stand on different pages or in the file name; use it
+  too for a phrase that may run over a page end.
+- **Text files** (`.txt .html .htm .md .lean .v .agda .lagda .tex`) are searched in parts of 200 lines;
+  a web page is searched as its text, without scripts and styles.
+
+**Not found.** `searched` counts the papers and pages, and gives a digest that is equal for two searches
+over the same contents. It also says what no search can see: pages with little text (scans, or nearly
+blank), pages where few whole words came out (`garbled`: unusable fonts, or mostly formulas), papers
+that could not be read, and file types that are not searched, such as images. On zero results the
+unreadable pages are listed by paper. `complete` is false while files are unread or a folder cannot be
+listed; it stays true when only single pages are unreadable, so read both.
+
+The extracted text of every paper is stored in `papers.sqlite3` in `REPOSEARCH_HOME`. If the papers are
+under copyright, keep that folder private.
 
 ## Copies
 
@@ -114,7 +159,7 @@ characters.
 
 ## What "not found" covers
 
-Every search answer, from `search`, `find_declaration` and `search_lines`, carries `searched`: versions,
+For repositories, every search answer, from `search`, `find_declaration` and `search_lines`, carries `searched`: versions,
 files searched, and files not searched with the reason (for `find_declaration`, only files in its four
 languages count as searched). On zero results it lists every `repo@commit`. An unknown repository or
 commit is a refusal, never an empty list, and `complete: false` means versions are still queued or, from
@@ -127,6 +172,7 @@ A version that was asked for and that GitHub did not supply is kept: `versions()
 ## Limits
 
 - GitHub only, public repositories only.
+- Images and scanned pages are not read: there is no text recognition.
 - GitHub also serves commits that exist only in a fork of the repository, so a full id is proof of
   the contents, not proof that the commit is on one of that repository's branches. A short id is
   checked against the branches and tags, unless it matches a version already held; one that matches
@@ -137,6 +183,6 @@ A version that was asked for and that GitHub did not supply is kept: `versions()
 
 | Setting | Default | Purpose |
 |---|---|---|
-| `REPOSEARCH_HOME` | `~/repoSearch` | the index and `copies/`. Keep it out of `AppData`: a Microsoft Store Python has its writes there redirected |
+| `REPOSEARCH_HOME` | `~/repoSearch` | both indexes, `copies/` and `papers.json`. Keep it out of `AppData`: a Microsoft Store Python has its writes there redirected |
 | `REPOSEARCH_MAX_COPIES_GB` | `20` | limit on the size of `copies/` |
 | `REPOSEARCH_HOST` / `REPOSEARCH_PORT` | `127.0.0.1` / `8018` | loopback only |

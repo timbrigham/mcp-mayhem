@@ -57,7 +57,7 @@ Each example runs in seconds from a fresh clone.
 | `structuredJsonValidator/` | a schema-checked JSON registry |
 | `notesSearch/` | full-text search over local notes |
 | `reservoirSearch/` | search over the Lean package index (Reservoir) |
-| `repoSearch/` | search over text and proof-assistant files in public GitHub repositories, at exact commits |
+| `repoSearch/` | search over text and proof-assistant files in public GitHub repositories, at exact commits, and over local papers by page |
 | `voiceRobot/` | reads an agent's replies aloud with local text-to-speech |
 | `mcpSupervisor/` | keeps the local servers running (Windows, PowerShell) |
 | `mcpcommon/` | code shared by the servers |

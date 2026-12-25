@@ -1,8 +1,9 @@
-"""FastMCP server: search over pinned versions of public git repositories.
+"""FastMCP server: search over pinned versions of public git repositories, and over local papers.
 
 Run:
     python -m repos_server.server
     # REPOSEARCH_HOME   index and git copies (default ~/repoSearch, NOT under AppData: see HOME)
+    #                   papers.json there names the paper folders (see papers.sample.json)
     # REPOSEARCH_HOST   must be loopback (default 127.0.0.1); REPOSEARCH_PORT (default 8018)
 
 ⚠ THE MODULE PATH ``repos_server`` IS LOAD-BEARING: the supervisor identifies a server by a
@@ -36,8 +37,10 @@ from mcpcommon.iserror import install as _install_is_error, install_resource_cla
 
 from repos_core.gitstore import GitStore, RepoError  # noqa: E402
 from repos_core.index import Index, MAX_COPY_BYTES  # noqa: E402
-from repos_server.results import (AddResult, CompareResult, LocateResult, ScanResult, ReadResult,  # noqa: E402
-                                  SearchResult, StatusResult, VersionsResult)
+from repos_core.papers import Papers  # noqa: E402
+from repos_server.results import (AddResult, AllResult, CompareResult, LocateResult,  # noqa: E402
+                                  PaperReadResult, PaperSearchResult, PapersResult, ReadResult,
+                                  ScanResult, SearchResult, StatusResult, VersionsResult)
 
 HERE = Path(__file__).resolve().parents[1]
 # ⚠ NOT UNDER %LOCALAPPDATA%. Measured 2026-12-24: a Microsoft Store Python has its AppData writes
@@ -57,11 +60,19 @@ if not _loopback:
 
 mcp = FastMCP(
     "repoSearch",
-    instructions="""Search over pinned versions of public git repositories kept as
-references. Several versions of one repository sit side by side. Everything is identified by
+    instructions="""Two libraries of references, searched separately or together: pinned
+versions of public git repositories, and local papers (PDFs, saved web pages and text files).
+
+"HAS ANYONE DONE THIS?": search_all(query) asks both and answers in two sections.
+PAPERS: search_papers(query) gives the paper, the page and an excerpt. within='paper' lets the
+words fall on different pages and also searches file names. The text is extracted by program: it
+finds the page, and the page itself is the evidence. Words and names work, formulas mostly do not.
+On zero results `searched.unreadable_pages` lists the pages no search can see (scans, broken fonts).
+
+REPOSITORIES. Several versions of one repository sit side by side. Everything is identified by
 repo + full commit id + path, and by the file's git blob id.
 
-START HERE: search(query). Words are ANDed within a file; "exact phrase"; NEAR(a b, 10);
+START HERE for code: search(query). Words are ANDed within a file; "exact phrase"; NEAR(a b, 10);
 prefix*; OR / NOT in capitals. Case and accents are ignored. camelCase names match whole and in
 parts: `positively expansive` finds isPositivelyExpansive. There is no stemming.
 
@@ -93,6 +104,8 @@ _READ = dict(readOnlyHint=True, destructiveHint=False, idempotentHint=True, open
 
 _INDEX: Optional[Index] = None
 _LOCK = threading.Lock()
+_PAPERS: Optional[Papers] = None
+_PAPERS_LOCK = threading.Lock()
 
 
 def index() -> Index:
@@ -105,13 +118,87 @@ def index() -> Index:
         return _INDEX
 
 
-async def _guard(tool: str, *args, **kwargs) -> dict:
+def papers_index() -> Papers:
+    global _PAPERS
+    with _PAPERS_LOCK:
+        if _PAPERS is None:
+            _PAPERS = Papers(HOME / "papers.sqlite3", HOME / "papers.json")
+        return _PAPERS
+
+
+async def _guard(tool: str, *args, of=index, **kwargs) -> dict:
     try:
         return {"ok": True, **await anyio.to_thread.run_sync(
-            lambda: functools.partial(getattr(index(), tool), *args, **kwargs)())}
+            lambda: functools.partial(getattr(of(), tool), *args, **kwargs)())}
     except RepoError as exc:
         return {"ok": False, "error_type": exc.error_type, "error": str(exc),
                 "satisfied_when": exc.satisfied_when}
+
+
+@mcp.tool(title="Search papers and repositories", annotations=ToolAnnotations(
+    title="Search papers and repositories", **_READ))
+async def search_all(query: str, limit: int = 10) -> AllResult:
+    """Ask both libraries at once. `papers` is what search_papers(query) answers, by page, and
+    `repositories` is what search(query) answers, by file. They are never mixed or ranked against
+    each other, and each has its own total and its own `searched`.
+
+    If one library cannot answer, its section holds ok: false with the reason and `complete` is
+    false: that is not a "not found". For filters or more results, call the two tools themselves."""
+    out: dict = {}
+
+    async def ask(key, **kw):
+        out[key] = await _guard("search", query, limit=limit, **kw)
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(functools.partial(ask, "papers", of=papers_index))
+        tg.start_soon(functools.partial(ask, "repositories"))
+    if not any(r["ok"] for r in out.values()):
+        return out["repositories"]
+    return {"ok": True, "query": query, "complete": all(r.get("complete") for r in out.values()),
+            "papers": out["papers"], "repositories": out["repositories"]}
+
+
+@mcp.tool(title="Search papers", annotations=ToolAnnotations(title="Search papers", **_READ))
+async def search_papers(query: str, within: Literal["page", "paper"] = "page",
+                        path_glob: Optional[str] = None, limit: int = 20,
+                        offset: int = 0) -> PaperSearchResult:
+    """Find pages of local papers holding the words of `query`, best match first. Query syntax is
+    that of search(): words are ANDed, "exact phrase", NEAR(a b, 10), prefix*, OR / NOT.
+
+    within='page' (default): all words on one page, one result per page. within='paper': anywhere
+    in one paper or in its file name, one result per paper with up to 3 best_pages. Use it for
+    "do we have a paper about this", and for a phrase that may run over a page end.
+
+    Each result: paper (path in its folder), file, sha256, page (position in the PDF),
+    printed_page when the number was found on the page and fits its neighbours, and an excerpt.
+    Text files and saved web pages have `part` and `lines` (200 a part; for a web page, lines of its
+    text, not of its source). `path_glob` is case-sensitive, and `*` crosses folders ('*cantor*').
+
+    `total` counts pages (or papers), `papers` distinct papers. A new file in the folder is found
+    by the next search; `complete: false` means some file was not read. Words split at a line end
+    are joined. The text is extracted by program, so open the page before quoting it.
+
+    NOT FOUND: quote `searched`. It counts papers and pages, and pages that cannot be searched
+    (`little_text`: scans and nearly blank pages; `garbled`: unusable letters, or mostly formulas),
+    listed by paper on zero results. `file_types_not_searched` counts the rest, such as images."""
+    return await _guard("search", query, of=papers_index, within=within, path_glob=path_glob,
+                        limit=limit, offset=offset)
+
+
+@mcp.tool(title="Read pages of a paper", annotations=ToolAnnotations(
+    title="Read pages of a paper", **_READ))
+async def read_paper(paper: str, page: int, pages: int = 1) -> PaperReadResult:
+    """Extracted text of up to 10 pages. `paper` is the path from a result, or its sha256 (12 or
+    more characters). `page` is the position in the PDF, or the part of a text file. Formulas and
+    layout may be wrong: use it to decide which page to open, not to quote from."""
+    return await _guard("read", paper, page, of=papers_index, pages=pages)
+
+
+@mcp.tool(title="List papers", annotations=ToolAnnotations(title="List papers", **_READ))
+async def papers(path_glob: Optional[str] = None, limit: int = 200,
+                 offset: int = 0) -> PapersResult:
+    """The papers held, by path: file, sha256, number of pages, other files with the same bytes,
+    and which pages cannot be searched. `path_glob` as in search_papers()."""
+    return await _guard("papers", of=papers_index, path_glob=path_glob, limit=limit, offset=offset)
 
 
 @mcp.tool(title="Search repositories", annotations=ToolAnnotations(title="Search repositories", **_READ))
@@ -240,8 +327,9 @@ async def compare(repo: str, a: str, b: str, path_glob: Optional[str] = None,
 @mcp.tool(title="Index status", annotations=ToolAnnotations(title="Index status", **_READ))
 async def status() -> StatusResult:
     """Sizes, the queue of versions waiting to be indexed, and every request that failed (with
-    the reason) and was not requested again."""
-    return await _guard("status")
+    the reason) and was not requested again. `papers` holds the same for the paper folders."""
+    out = await _guard("status")
+    return {**out, "papers": await _guard("status", of=papers_index)} if out["ok"] else out
 
 
 class VersionRequest(BaseModel):
@@ -265,8 +353,8 @@ async def add_versions(items: list[VersionRequest]) -> AddResult:
 
 
 @mcp.resource("docs://reposearch/readme", name="repoSearch README",
-              title="repoSearch - pinned reference repositories",
-              description="How versions are identified, what is searched, and the limits.",
+              title="repoSearch - reference repositories and papers",
+              description="How versions and papers are identified, what is searched, and the limits.",
               mime_type="text/markdown")
 def _readme() -> str:
     try:
@@ -277,11 +365,13 @@ def _readme() -> str:
 
 def main() -> None:
     os.environ["ZPLOG_ENABLED"] = "0"          # see the module docstring
-    try:
-        threading.Thread(target=index().run_background, args=(threading.Event(),), daemon=True,
-                         name="repoSearch-indexer").start()
-    except RepoError:
-        pass                                    # served as a refusal on every call
+    # One thread each, so a repository download of an hour cannot hold up a new paper.
+    for of, name in ((index, "repoSearch-indexer"), (papers_index, "repoSearch-papers")):
+        try:
+            threading.Thread(target=of().run_background, args=(threading.Event(),), daemon=True,
+                             name=name).start()
+        except RepoError:
+            pass                                # served as a refusal on every call to that index
     _serve_with_call_log(mcp, "repoSearch")
 
 

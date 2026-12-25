@@ -1,7 +1,7 @@
 [project]
 name = "reposearch"
 version = "0.1.0"
-description = "Search over pinned versions of public git repositories (SQLite FTS5, partial git clones)."
+description = "Search over pinned versions of public git repositories and over local papers (SQLite FTS5, partial git clones)."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = []
