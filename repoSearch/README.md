@@ -135,19 +135,22 @@ The model runs on this computer, but whatever client asks for a page receives it
 
     python -m repos_core.ocr <scan.pdf> [more.pdf ...]
 
-reads the pages of a PDF that have no usable text: fewer than 100 characters, or few whole words. That is
-mostly scans, but also a short page, or one that is nearly all formulas. It is run in the same way as for
-photos and also needs `pdftotext` and `pdftoppm`, from Poppler. The PDFs must be in a folder that
-`papers.json` names, or a subfolder of one.
+reads the pages of a PDF that have no usable text: fewer than 100 characters without the spaces, or few
+whole words. That is mostly scans, but also a short page, or one that is nearly all formulas. As for photos,
+run it from this folder, with Ollama running and `glm-ocr` pulled. It also needs `pdftotext` and `pdftoppm`,
+from Poppler. For the pages to be searchable, the PDF must be in a folder that `papers.json` names, or a
+subfolder of one.
 
 The text goes to `<scan>.ocr.md` beside the PDF, and the PDF is not changed. In a search such a page is an
 ordinary page of its PDF, with a `caution` and without a `printed_page`, and `searched` counts it in
 `pdf_pages_read_by_model`. A page with usable text of its own keeps it. A page for which the model failed
-or gave no text stays listed as `little_text` or `garbled`.
+or gave no text stays listed as `little_text` or `garbled`. One that gave no text can simply be blank, so
+it is not tried again until the model is updated.
 
 **Never quote this text either.** What the photo section says about copyright and about running it again
 holds here too. Do not edit the `.ocr.md` file while the command runs: it would overwrite your change. If
-the PDF itself changes, its old scan text is no longer used, and the next run keeps it in a `.bak` file.
+the PDF itself changes, its old scan text is no longer used, and before the command replaces that text it
+copies it to a `.bak` file.
 
 Of 636 such pages in 12 papers in English and German, the model failed on 4, and gave no text for 8, which
 are blank. How accurate the other 624 are was not measured. On one paper in Persian it failed on most

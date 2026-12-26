@@ -242,6 +242,8 @@ class Papers:
             # missing today keeps its rows: see _walk.
             for (r,) in c.execute("SELECT DISTINCT root FROM files").fetchall():
                 if r not in {n for n, _ in self.roots}:
+                    self._recheck_copies(c, r, [p for (p,) in c.execute(
+                        "SELECT path FROM files WHERE root=?", (r,))])
                     c.execute("DELETE FROM files WHERE root=?", (r,))
             # Read again: anything that failed, and anything an older version extracted.
             c.execute("UPDATE files SET size=NULL WHERE doc_id IS NULL OR doc_id IN (SELECT id "
@@ -310,21 +312,27 @@ class Papers:
         return s.st_size, s.st_mtime_ns
 
     def _scan_pages(self, pdf: Path, sha: str) -> tuple[dict[int, str], str]:
-        """({page: text read by a model}, digest of that and of how it is used), or ({}, "") without any."""
+        """({page: text read by a model}, digest of that and of how it is used), or ({}, "") without any.
+        Raises OSError when the file is there and cannot be opened now."""
         try:
             texts = ocr.pdf_texts(self._scan_text(pdf).read_text(encoding="utf-8-sig"), sha)
             ordered = sorted(texts.items())
-        except (OSError, ValueError, KeyError, TypeError):      # e.g. a page number edited to "2"
+        except (FileNotFoundError, ValueError, KeyError, TypeError):    # none, or damaged
             return {}, ""
         return texts, hashlib.sha256(json.dumps([2, ordered]).encode()
                                      ).hexdigest()[:16] if texts else ""
 
     def _copies_scan(self, c, sha: str, root: str, path: str) -> list[tuple[dict[int, str], str]]:
         """_scan_pages of the other places in the library that hold this same PDF."""
-        folders = dict(self.roots)
-        return [self._scan_pages(folders[r] / p, sha) for r, p in c.execute(
-            "SELECT f.root, f.path FROM files f JOIN docs d ON d.id=f.doc_id WHERE d.sha=? AND "
-            "NOT (f.root=? AND f.path=?) ORDER BY 1, 2", (sha, root, path)) if r in folders]
+        folders, out = dict(self.roots), []
+        for r, p in c.execute(
+                "SELECT f.root, f.path FROM files f JOIN docs d ON d.id=f.doc_id WHERE d.sha=? AND "
+                "NOT (f.root=? AND f.path=?) ORDER BY 1, 2", (sha, root, path)).fetchall():
+            try:
+                out.append(self._scan_pages(folders[r] / p, sha))
+            except (OSError, KeyError):
+                pass
+        return out
 
     def _pdf_pages(self, data: bytes, sha: str) -> list[str]:
         if not self.pdftotext:
@@ -367,10 +375,16 @@ class Papers:
         out = {"root": root, "path": path, "sha": sha, "bytes": len(data), "error": None,
                "size": size, "mtime": mtime,
                "kind": "pdf" if path.lower().endswith(".pdf") else "text"}
-        texts, out["scan"] = self._scan_pages(full, sha) if out["kind"] == "pdf" else ({}, "")
+        busy = False
+        try:
+            texts, out["scan"] = self._scan_pages(full, sha) if out["kind"] == "pdf" else ({}, "")
+        except OSError:                             # held by an editor or a virus scan
+            texts, out["scan"], out["size"], busy = {}, "", None, True      # None: try again
         with closing(self._connect()) as c:
             row = c.execute("SELECT id, scan_of(extractor) FROM docs WHERE sha=? AND error IS NULL AND "
                             "extractor LIKE ?", (sha, "v%d %%" % EXTRACT_VERSION)).fetchone()
+            if row and busy:
+                return out                          # what is indexed stays until then
             if out["kind"] == "pdf":                # copies of one PDF share one entry
                 for other, digest in self._copies_scan(c, sha, root, path):
                     if row and digest and digest == row[1]:
@@ -462,6 +476,13 @@ class Papers:
         c.execute("DELETE FROM whole WHERE rowid=?", (doc,))
         c.execute("DELETE FROM docs WHERE id=?", (doc,))
 
+    @staticmethod
+    def _recheck_copies(c, root: str, gone: list[str]) -> None:
+        """The scan text of a PDF can have come from a copy that is gone: read the others again."""
+        c.executemany("UPDATE files SET size=NULL WHERE doc_id=(SELECT f.doc_id FROM files f JOIN "
+                      "docs d ON d.id=f.doc_id WHERE f.root=? AND f.path=? AND "
+                      "scan_of(d.extractor)<>'')", ((root, p) for p in gone))
+
     def _drop_orphans(self, c) -> None:
         for (doc,) in c.execute("SELECT id FROM docs WHERE id NOT IN (SELECT doc_id FROM files "
                                 "WHERE doc_id IS NOT NULL)").fetchall():
@@ -488,11 +509,7 @@ class Papers:
                             if p not in found]
                     if gone:
                         with c:
-                            # The scan text of a PDF can have come from the copy that is gone.
-                            c.executemany(
-                                "UPDATE files SET size=NULL WHERE doc_id=(SELECT f.doc_id FROM files "
-                                "f JOIN docs d ON d.id=f.doc_id WHERE f.root=? AND f.path=? AND "
-                                "scan_of(d.extractor)<>'')", ((name, p) for p in gone))
+                            self._recheck_copies(c, name, gone)
                             c.executemany("DELETE FROM files WHERE root=? AND path=?",
                                           ((name, p) for p in gone))
                             self._drop_orphans(c)

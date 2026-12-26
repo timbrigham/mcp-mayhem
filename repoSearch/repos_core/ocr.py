@@ -76,13 +76,12 @@ def parse(text: str) -> list[dict]:
 def has_text(answer: str) -> bool:
     """False for an answer without a word or number in it. For a blank page the model gives an empty
     code fence, "```markdown" and "```"; for a printed one that it missed it could give the same."""
-    return any(ch.isalnum() for l in answer.split("\n") if not l.lstrip().startswith("```")
-               for ch in l)
+    return any(ch.isalnum() for ch in re.sub(r"^\s*```\w*\s*$", "", answer, flags=re.M))
 
 
 def _save(target: Path, text: str) -> None:
     """All of it or nothing. Windows refuses to replace a file that a program has open, and the
-    index opens this one after every save, so it is tried for a few seconds."""
+    index opens this one now and then, so it is tried for a few seconds."""
     tmp = target.with_name(target.name + ".partial")
     tmp.write_bytes(text.encode())
     for wait in (.1, .3, 1, 3, None):
@@ -202,7 +201,10 @@ def run(folder: Path, title: str, reader=read_photo, model: str | None = None) -
         new = {"page": labels[n], "file": n, "sha256": hashlib.sha256(data).hexdigest(),
                "model": model}
         try:
-            done[n] = {**new, "text": reader(data)}
+            text = reader(data)
+            if not has_text(text):
+                raise RuntimeError("the model gave no text")
+            done[n] = {**new, "text": text}
             print("%s %d/%d %s" % (datetime.now(timezone.utc).strftime("%H:%M:%SZ"), k,
                                    len(names), n), flush=True)
         except Exception as exc:                    # noqa: BLE001 - one bad photo, not the job
@@ -220,7 +222,7 @@ def pdf_texts(text: str, sha: str) -> dict[int, str]:
     A page for which the model gave no text is left out, so it still counts as unreadable."""
     if not text.startswith(PDF_MARK):
         return {}
-    return {s["page"]: s["text"] for s in parse(text)
+    return {int(s["page"]): s["text"] for s in parse(text)
             if s["sha256"] == sha and "not_read" not in s and has_text(s["text"])}
 
 
@@ -282,10 +284,14 @@ def run_pdf(pdf: Path, reader=read_photo, model: str | None = None, pages=pages_
         print("%s: every page has text already" % pdf.name, flush=True)
         return []
     model = model or model_id()
-    done = {s["page"]: s for s in parse(old) if s["sha256"] == sha and "not_read" not in s}
+    done = {int(s["page"]): {**s, "page": int(s["page"])} for s in parse(old) if s["sha256"] == sha and "not_read" not in s}
     of_other = {s["sha256"] for s in parse(old) if s["sha256"] != sha and s["text"]}
     if of_other:
-        aside = pdf.with_name("%s.%s%s.bak" % (pdf.stem, min(of_other)[:12], PDF_SUFFIX))
+        for k in range(1, 1000):                    # never over an older one with other contents
+            aside = pdf.with_name("%s.%s%s%s.bak" % (
+                pdf.stem, min(of_other)[:12], "" if k == 1 else ".%d" % k, PDF_SUFFIX))
+            if not aside.exists() or aside.read_text(encoding="utf-8") == old:
+                break
         _save(aside, old)
         print("%s was read from another version of the PDF: kept as %s" % (target.name, aside.name),
               flush=True)
@@ -295,7 +301,10 @@ def run_pdf(pdf: Path, reader=read_photo, model: str | None = None, pages=pages_
             continue
         new = {"page": n, "sha256": sha, "model": model}
         try:
-            done[n] = {**new, "text": reader(draw(data, n))}
+            text = reader(draw(data, n))
+            if not has_text(text) and n in done and has_text(done[n]["text"]):
+                raise RuntimeError("the model gave no text, so the earlier text stays")
+            done[n] = {**new, "text": text}
             print("%s %d/%d %s p. %d%s" % (
                 datetime.now(timezone.utc).strftime("%H:%M:%SZ"), k, len(todo), pdf.name, n,
                 "" if has_text(done[n]["text"]) else ": NO TEXT FOUND, look whether it is blank"),

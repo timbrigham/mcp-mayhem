@@ -518,4 +518,38 @@ def test_scan_text_saved_by_an_editor_or_damaged(lib):
     ix = lib.open()
     assert _hits(ix.search("needle")) == [("s.pdf", 1)]
     md.write_bytes(md.read_bytes().replace(b'"page": 2', b'"page": "2"'))
+    assert _hits(ix.search("other")) == [("s.pdf", 2)]
+    md.write_bytes(md.read_bytes().replace(b'"page": "2"', b'"page": "two"'))
     assert ix.search("needle")["total"] == 0        # not used, and no other search fails
+
+
+@pytest.mark.parametrize("known", [False, True])
+def test_scan_text_that_is_in_use_is_read_later(lib, monkeypatch, known):
+    lib.put("s.pdf", "", "")
+    ix = lib.open()
+    if known:
+        _scan_text(lib, "s.pdf", p1="needle")
+        assert ix.search("needle")["total"] == 1
+    _scan_text(lib, "s.pdf", p1="needle", p2="corrected")
+    real = mod.ocr.pdf_texts
+
+    def in_use(*a):
+        raise PermissionError("in use")
+    monkeypatch.setattr(mod.ocr, "pdf_texts", in_use)
+    assert ix.search("needle")["total"] == known    # what is indexed stays until then
+    monkeypatch.setattr(mod.ocr, "pdf_texts", real)
+    assert ix.search("corrected")["total"] == 1
+
+
+def test_scan_text_from_a_folder_no_longer_configured_goes(lib, tmp_path):
+    lib.put("one/a.pdf", "", "same")
+    lib.put("two/a.pdf", "", "same")
+    _scan_text(lib, "two/a.pdf", p1="needle")
+
+    def roots(*names):
+        (tmp_path / "papers.json").write_text(json.dumps({"roots": [
+            {"name": n, "path": str(lib.folder / n)} for n in names]}), encoding="utf-8")
+    roots("one", "two")
+    assert lib.open().search("needle")["total"] == 1
+    roots("one")
+    assert lib.open().search("needle")["total"] == 0

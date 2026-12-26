@@ -267,6 +267,30 @@ def test_text_from_an_earlier_version_of_the_pdf_is_put_aside(scan):
     go()
     kept = list(folder.glob("*.bak"))
     assert [p.read_bytes() for p in kept] == [before]
+    for data, n in ((b"%PDF one", 2), (b"%PDF two", 3)):    # back, and there again
+        (folder / "s.pdf").write_bytes(data)
+        go("m@2")
+        assert len(list(folder.glob("*.bak"))) == n
+    assert before in [p.read_bytes() for p in folder.glob("*.bak")]
+
+
+def test_an_empty_answer_never_replaces_text(scan, folder):
+    where, calls, go = scan
+    go()
+    before = _pages(where)
+    assert len(go("m@2", lambda d: "```markdown\n```")) == 2 and _pages(where) == before
+    run(folder, "T", _reader([]), "m@1")
+    photos = _texts(folder)
+    assert len(run(folder, "T", lambda d: "", "m@2")) == 3 and _texts(folder) == photos
+
+
+def test_a_page_number_changed_to_text_does_not_stop_the_command(scan):
+    folder, calls, go = scan
+    go()
+    p = folder / "s.ocr.md"
+    p.write_bytes(p.read_bytes().replace(b'"page": 3', b'"page": "3"'))
+    assert go(pages=(1, 2, 3)) == [] and calls == [b"1", b"3", b"2"]
+    assert sorted(_pages(folder)) == [1, 2, 3]
 
 
 def test_a_byte_order_mark_from_an_editor_does_no_harm(scan):
