@@ -135,15 +135,24 @@ The model runs on this computer, but whatever client asks for a page receives it
 
     python -m repos_core.ocr <scan.pdf> [more.pdf ...]
 
-does the same for the pages of a PDF that have no usable text. It also needs `pdftoppm`, from Poppler. The
-text goes to `<scan>.ocr.md` beside the PDF, and the PDF is not changed. In a search such a page is an
-ordinary page of its PDF, with a `caution` and without a `printed_page`, and `searched` counts it in `pdf_pages_read_by_model`. A page
-that has usable text of its own keeps it. If the PDF is replaced by another file, the old scan text is no
-longer used. The rules above on quoting, on running it again and on copyright hold here too.
+reads the pages of a PDF that have no usable text: fewer than 100 characters, or few whole words. That is
+mostly scans, but also a short page, or one that is nearly all formulas. It is run in the same way as for
+photos and also needs `pdftotext` and `pdftoppm`, from Poppler. The PDFs must be in a folder that
+`papers.json` names, or a subfolder of one.
 
-Of 636 such pages in 12 papers in English and German, 4 could not be read. On one paper in Persian the
-model failed on most pages and wrote nonsense on another, so look at the `.ocr.md` file before you rely on
-it for a script other than Latin, and delete the file if it is nonsense.
+The text goes to `<scan>.ocr.md` beside the PDF, and the PDF is not changed. In a search such a page is an
+ordinary page of its PDF, with a `caution` and without a `printed_page`, and `searched` counts it in
+`pdf_pages_read_by_model`. A page with usable text of its own keeps it. A page for which the model failed
+or gave no text stays listed as `little_text` or `garbled`.
+
+**Never quote this text either.** What the photo section says about copyright and about running it again
+holds here too. Do not edit the `.ocr.md` file while the command runs: it would overwrite your change. If
+the PDF itself changes, its old scan text is no longer used, and the next run keeps it in a `.bak` file.
+
+Of 636 such pages in 12 papers in English and German, the model failed on 4, and gave no text for 8, which
+are blank. How accurate the other 624 are was not measured. On one paper in Persian it failed on most
+pages and wrote nonsense on another, so look at the `.ocr.md` file before you rely on it for a script other
+than Latin, and delete the file if it is nonsense.
 
 ## Copies
 

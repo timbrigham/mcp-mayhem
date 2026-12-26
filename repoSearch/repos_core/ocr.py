@@ -5,8 +5,8 @@
 
 Writes OCR.md in that folder, or scan.ocr.md beside scan.pdf, and changes none of your other files.
 Of a PDF only the pages without usable text are read; pdftotext and pdftoppm (Poppler) find and draw
-them. Needs Pillow, and Ollama running on this host
-with the glm-ocr model. The paper index picks the file up like any other and gives results by page.
+them. Needs Pillow, and Ollama running on this host with the glm-ocr model. The paper index gives the
+text of photos by page, and that of a PDF as the pages of the PDF.
 Run it again after adding photos: it reads the new and changed ones (each section carries the SHA-256
 of its photo) and those it could not read before. After an update of the model it reads every photo.
 
@@ -28,6 +28,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -72,6 +73,27 @@ def parse(text: str) -> list[dict]:
                                               else len(text)].strip("\n")} for k, m in enumerate(ms)]
 
 
+def has_text(answer: str) -> bool:
+    """False for an answer without a word or number in it. For a blank page the model gives an empty
+    code fence, "```markdown" and "```"; for a printed one that it missed it could give the same."""
+    return any(ch.isalnum() for l in answer.split("\n") if not l.lstrip().startswith("```")
+               for ch in l)
+
+
+def _save(target: Path, text: str) -> None:
+    """All of it or nothing. Windows refuses to replace a file that a program has open, and the
+    index opens this one after every save, so it is tried for a few seconds."""
+    tmp = target.with_name(target.name + ".partial")
+    tmp.write_bytes(text.encode())
+    for wait in (.1, .3, 1, 3, None):
+        try:
+            return os.replace(tmp, target)
+        except PermissionError:
+            if wait is None:
+                raise
+            time.sleep(wait)
+
+
 def pages_of(text: str) -> list[tuple[str, str, bool]]:
     """[(printed page, text, whether any photo of it was read)] in page order. Retakes of one page
     become ONE page holding the text of each: where a blurred photo reads wrongly, another can read
@@ -79,9 +101,10 @@ def pages_of(text: str) -> list[tuple[str, str, bool]]:
     by: dict[str, list[str]] = {}
     read = set()
     for s in parse(text):
+        ok = "not_read" not in s and has_text(s["text"])
         by.setdefault(s["page"], []).append("[photo: %s%s]\n%s" % (
-            s["file"], " (not read)" if "not_read" in s else "", s["text"]))
-        if "not_read" not in s:
+            s["file"], "" if ok else " (not read)", s["text"]))
+        if ok:
             read.add(s["page"])
 
     def order(label: str):
@@ -150,7 +173,7 @@ def run(folder: Path, title: str, reader=read_photo, model: str | None = None) -
     """Read what is new; returns the photos that failed. Saved after every photo, so a stopped job
     resumes where it was."""
     target = folder / NAME
-    old = target.read_text(encoding="utf-8") if target.exists() else ""
+    old = target.read_text(encoding="utf-8-sig") if target.exists() else ""
     if old and not old.startswith(MARK):
         raise SystemExit("%s was not written by this program: left alone" % target)
     names = sorted(p.name for p in folder.iterdir() if p.suffix.lower() in PHOTO_EXT)
@@ -171,9 +194,7 @@ def run(folder: Path, title: str, reader=read_photo, model: str | None = None) -
     failed = []
 
     def save():
-        tmp = target.with_name(NAME + ".partial")
-        tmp.write_bytes(render(title, [done[n] for n in sorted(done)]).encode())
-        os.replace(tmp, target)
+        _save(target, render(title, [done[n] for n in sorted(done)]))
     for k, n in enumerate(names, 1):
         if n in done and done[n]["model"] == model:
             continue
@@ -195,10 +216,12 @@ def run(folder: Path, title: str, reader=read_photo, model: str | None = None) -
 
 
 def pdf_texts(text: str, sha: str) -> dict[int, str]:
-    """{page: text} from a .ocr.md, for the PDF with these exact bytes; {} when it is of another."""
+    """{page: text} from a .ocr.md, for the PDF with these exact bytes; {} when it is of another.
+    A page for which the model gave no text is left out, so it still counts as unreadable."""
     if not text.startswith(PDF_MARK):
         return {}
-    return {s["page"]: s["text"] for s in parse(text) if s["sha256"] == sha and "not_read" not in s}
+    return {s["page"]: s["text"] for s in parse(text)
+            if s["sha256"] == sha and "not_read" not in s and has_text(s["text"])}
 
 
 def render_pdf(name: str, sections: list[dict]) -> str:
@@ -246,9 +269,10 @@ def draw_page(data: bytes, n: int) -> bytes:
 
 def run_pdf(pdf: Path, reader=read_photo, model: str | None = None, pages=pages_without_text,
             draw=draw_page) -> list[str]:
-    """As run(), for the pages of one PDF that have no usable text of their own."""
+    """As run(), for the pages of one PDF that have no usable text of their own. Text read from
+    an earlier version of the PDF is put aside in a .bak file, as it may hold corrections."""
     target = pdf.with_name(pdf.stem + PDF_SUFFIX)
-    old = target.read_text(encoding="utf-8") if target.exists() else ""
+    old = target.read_text(encoding="utf-8-sig") if target.exists() else ""
     if old and not old.startswith(PDF_MARK):
         raise SystemExit("%s was not written by this program: left alone" % target)
     data = pdf.read_bytes()
@@ -259,6 +283,12 @@ def run_pdf(pdf: Path, reader=read_photo, model: str | None = None, pages=pages_
         return []
     model = model or model_id()
     done = {s["page"]: s for s in parse(old) if s["sha256"] == sha and "not_read" not in s}
+    of_other = {s["sha256"] for s in parse(old) if s["sha256"] != sha and s["text"]}
+    if of_other:
+        aside = pdf.with_name("%s.%s%s.bak" % (pdf.stem, min(of_other)[:12], PDF_SUFFIX))
+        _save(aside, old)
+        print("%s was read from another version of the PDF: kept as %s" % (target.name, aside.name),
+              flush=True)
     failed = []
     for k, n in enumerate(todo, 1):
         if n in done and done[n]["model"] == model:
@@ -266,16 +296,28 @@ def run_pdf(pdf: Path, reader=read_photo, model: str | None = None, pages=pages_
         new = {"page": n, "sha256": sha, "model": model}
         try:
             done[n] = {**new, "text": reader(draw(data, n))}
-            print("%s %d/%d %s p. %d" % (datetime.now(timezone.utc).strftime("%H:%M:%SZ"), k,
-                                         len(todo), pdf.name, n), flush=True)
+            print("%s %d/%d %s p. %d%s" % (
+                datetime.now(timezone.utc).strftime("%H:%M:%SZ"), k, len(todo), pdf.name, n,
+                "" if has_text(done[n]["text"]) else ": NO TEXT FOUND, look whether it is blank"),
+                flush=True)
         except Exception as exc:                    # noqa: BLE001 - one bad page, not the job
             failed.append("%s p. %d: %s" % (pdf.name, n, exc))
             print("FAILED", failed[-1], flush=True)
             done.setdefault(n, {**new, "not_read": str(exc)[:200], "text": ""})
-        tmp = target.with_name(target.name + ".partial")
-        tmp.write_bytes(render_pdf(pdf.name, [done[i] for i in sorted(done)]).encode())
-        os.replace(tmp, target)
+        _save(target, render_pdf(pdf.name, [done[i] for i in sorted(done)]))
     return failed
+
+
+def run_pdfs(pdfs: list[Path], one=run_pdf) -> list[str]:
+    """One PDF that cannot be done must not keep the rest from being read."""
+    bad = []
+    for p in pdfs:
+        try:
+            bad += one(p)
+        except (Exception, SystemExit) as exc:      # noqa: BLE001
+            bad.append("%s: %s" % (p.name, exc))
+            print("STOPPED", bad[-1], flush=True)
+    return bad
 
 
 def main() -> None:
@@ -284,12 +326,12 @@ def main() -> None:
     ap.add_argument("--title", help="needed for a folder of photos")
     a = ap.parse_args()
     if all(p.suffix.lower() == ".pdf" for p in a.source):
-        bad = [b for p in a.source for b in run_pdf(p)]
+        bad = run_pdfs(a.source)
     elif len(a.source) == 1 and a.source[0].is_dir() and a.title:
         bad = run(a.source[0], a.title)
     else:
         ap.error("give PDF files, or one folder of photos with --title")
-    print("%d page(s) could not be read" % len(bad) if bad else "nothing is left to read")
+    print("%d page(s) or file(s) could not be read: see above" % len(bad) if bad else "nothing is left to read")
     sys.exit(1 if bad else 0)
 
 

@@ -270,9 +270,9 @@ class Papers:
             dirs[:] = [x for x in dirs if x != ".git"]
             beside = {n[:-4] + ocr.PDF_SUFFIX for n in names if n.lower().endswith(".pdf")}
             for n in names:
-                if n in beside:                     # part of its PDF, not a paper of its own
-                    continue
                 p = os.path.join(d, n)
+                if n in beside and self._is_scan_text(p):   # part of its PDF, not its own paper
+                    continue
                 ext = os.path.splitext(n)[1].lower()
                 if ext not in EXTENSIONS:
                     other[ext or "(none)"] = other.get(ext or "(none)", 0) + 1
@@ -287,6 +287,15 @@ class Papers:
     @staticmethod
     def _scan_text(pdf) -> Path:
         return Path(os.path.splitext(pdf)[0] + ocr.PDF_SUFFIX)
+
+    @staticmethod
+    def _is_scan_text(path) -> bool:
+        """Whether the OCR command wrote it. Anyone's own `x.ocr.md` is a text file like another."""
+        try:
+            with open(path, "rb") as f:
+                return f.read(64).removeprefix(b"\xef\xbb\xbf").startswith(ocr.PDF_MARK.encode())
+        except OSError:                             # in use: the OCR command is saving it
+            return True
 
     def _stamp(self, path) -> tuple[int, int]:
         """(size, time) of a file; for a PDF, plus those of the scan text beside it, so that a
@@ -303,11 +312,19 @@ class Papers:
     def _scan_pages(self, pdf: Path, sha: str) -> tuple[dict[int, str], str]:
         """({page: text read by a model}, digest of that and of how it is used), or ({}, "") without any."""
         try:
-            texts = ocr.pdf_texts(self._scan_text(pdf).read_text(encoding="utf-8"), sha)
-        except (OSError, ValueError, KeyError):
-            texts = {}
-        return texts, hashlib.sha256(json.dumps([2, sorted(texts.items())]).encode()
+            texts = ocr.pdf_texts(self._scan_text(pdf).read_text(encoding="utf-8-sig"), sha)
+            ordered = sorted(texts.items())
+        except (OSError, ValueError, KeyError, TypeError):      # e.g. a page number edited to "2"
+            return {}, ""
+        return texts, hashlib.sha256(json.dumps([2, ordered]).encode()
                                      ).hexdigest()[:16] if texts else ""
+
+    def _copies_scan(self, c, sha: str, root: str, path: str) -> list[tuple[dict[int, str], str]]:
+        """_scan_pages of the other places in the library that hold this same PDF."""
+        folders = dict(self.roots)
+        return [self._scan_pages(folders[r] / p, sha) for r, p in c.execute(
+            "SELECT f.root, f.path FROM files f JOIN docs d ON d.id=f.doc_id WHERE d.sha=? AND "
+            "NOT (f.root=? AND f.path=?) ORDER BY 1, 2", (sha, root, path)) if r in folders]
 
     def _pdf_pages(self, data: bytes, sha: str) -> list[str]:
         if not self.pdftotext:
@@ -354,11 +371,12 @@ class Papers:
         with closing(self._connect()) as c:
             row = c.execute("SELECT id, scan_of(extractor) FROM docs WHERE sha=? AND error IS NULL AND "
                             "extractor LIKE ?", (sha, "v%d %%" % EXTRACT_VERSION)).fetchone()
-            if row and not out["scan"] and row[1]:  # another copy of this PDF may have the scan text
-                folders = dict(self.roots)
-                if any(self._scan_pages(folders[r] / p, sha)[1] for r, p in c.execute(
-                        "SELECT root, path FROM files WHERE doc_id=?", (row[0],)) if r in folders):
-                    return out
+            if out["kind"] == "pdf":                # copies of one PDF share one entry
+                for other, digest in self._copies_scan(c, sha, root, path):
+                    if row and digest and digest == row[1]:
+                        return out                  # what is indexed is still in the library
+                    if digest and not texts:
+                        texts, out["scan"] = other, digest
             if row and row[1] == out["scan"]:
                 return out                          # these bytes are already indexed
         try:
@@ -378,9 +396,13 @@ class Papers:
                 pages = ["\n".join(lines[k:k + SPLIT_LINES])
                          for k in range(0, len(lines), SPLIT_LINES)]
             out["pages"] = [clean(p) for p in pages]
-            out["by_model"] = {n for n, p in enumerate(out["pages"], 1) if n in texts and page_flag(p)}
-            for n in out["by_model"]:
-                out["pages"][n - 1] = clean(texts[n])
+            if out["kind"] == "pdf":
+                out["by_model"] = {n for n, p in enumerate(out["pages"], 1)
+                                   if n in texts and page_flag(p)}
+                for n in out["by_model"]:
+                    out["pages"][n - 1] = clean(texts[n])
+            elif text.startswith(ocr.PDF_MARK):     # scan text whose PDF is gone
+                out["by_model"] = set(range(1, len(pages) + 1))
         except RepoError as exc:
             out["error"], out["pages"] = str(exc), []
         return out
@@ -390,8 +412,13 @@ class Papers:
             c.execute("INSERT OR REPLACE INTO files VALUES(?,?,NULL,NULL,NULL,?)",
                       (d["root"], d["path"], d["error"]))
             return
-        row = c.execute("SELECT id FROM docs WHERE sha=?", (d["sha"],)).fetchone()
-        if "pages" in d:
+        row = c.execute("SELECT id, scan_of(extractor), error IS NULL AND extractor LIKE ? FROM docs "
+                        "WHERE sha=?", ("v%d %%" % EXTRACT_VERSION, d["sha"])).fetchone()
+        # Two copies of one PDF can be read at the same time, before either is stored. The second
+        # must not replace scan text that the first brought in: nothing would ever notice.
+        kept = row and row[1] and row[2] and any(
+            digest == row[1] for _, digest in self._copies_scan(c, d["sha"], d["root"], d["path"]))
+        if "pages" in d and not kept:
             if row:
                 self._drop_doc(c, row[0])
             pdf = d["kind"] == "pdf"
@@ -403,7 +430,7 @@ class Papers:
                                     " | scan " + d["scan"] if d.get("scan") else ""),
                                 _now())).lastrowid
             # A model leaves the page header out, so a number at the edge of its text is something
-            # else. Measured 2026-12-25: page 624 of a journal was given as 2, from an equation.
+            # else. Measured 2026-12-25: page 624 of a journal was given as 2.
             model = d.get("by_model", ())
             nums = (printed_numbers(["" if n in model else p for n, p in enumerate(d["pages"], 1)])
                     if pdf else
@@ -447,7 +474,7 @@ class Papers:
         if not self._lock.acquire(timeout=-1 if seconds is None else .2):
             return False
         try:
-            todo = []
+            todo, listed = [], []
             with closing(self._connect()) as c:
                 for name, folder in self.roots:
                     try:
@@ -456,14 +483,22 @@ class Papers:
                     except OSError as exc:
                         self._root_error[name] = "could not be listed: %s" % exc
                         continue
-                    have = {p: (s, m) for p, s, m in c.execute(
-                        "SELECT path, size, mtime FROM files WHERE root=?", (name,))}
-                    gone = [p for p in have if p not in found]
+                    listed.append((name, folder, found))
+                    gone = [p for (p,) in c.execute("SELECT path FROM files WHERE root=?", (name,))
+                            if p not in found]
                     if gone:
                         with c:
+                            # The scan text of a PDF can have come from the copy that is gone.
+                            c.executemany(
+                                "UPDATE files SET size=NULL WHERE doc_id=(SELECT f.doc_id FROM files "
+                                "f JOIN docs d ON d.id=f.doc_id WHERE f.root=? AND f.path=? AND "
+                                "scan_of(d.extractor)<>'')", ((name, p) for p in gone))
                             c.executemany("DELETE FROM files WHERE root=? AND path=?",
                                           ((name, p) for p in gone))
                             self._drop_orphans(c)
+                for name, folder, found in listed:
+                    have = {p: (s, m) for p, s, m in c.execute(
+                        "SELECT path, size, mtime FROM files WHERE root=?", (name,))}
                     todo += [(name, p, folder / p) for p, k in found.items() if have.get(p) != k]
                 self._pending = len(todo)
                 with ThreadPoolExecutor(WORKERS) as pool:
@@ -533,8 +568,8 @@ class Papers:
         flags = dict(c.execute("SELECT coalesce(u.flag, ''), count(*) FROM units u JOIN sel ON "
                                "sel.id=u.doc_id JOIN docs d ON d.id=u.doc_id WHERE d.kind='pdf' "
                                "GROUP BY 1"))
-        by_model = c.execute("SELECT count(*) FROM units u JOIN sel ON sel.id=u.doc_id WHERE "
-                             "u.by_model").fetchone()[0]
+        by_model = c.execute("SELECT count(*) FROM units u JOIN sel ON sel.id=u.doc_id JOIN "
+                             "docs d ON d.id=u.doc_id WHERE u.by_model AND d.kind='pdf'").fetchone()[0]
         shas = [s for (s,) in c.execute("SELECT sha || scan_of(extractor) FROM docs JOIN sel USING(id) "
                                         "ORDER BY sha")]
         other: dict[str, int] = {}
@@ -602,7 +637,8 @@ class Papers:
             return {"page": n, "printed_page": printed, "photos": _PHOTO.findall(text),
                     "caution": PHOTO_CAUTION, **({"unreadable": flag} if flag else {})}
         if kind == "text":
-            return {"part": n, "lines": "%d-%d" % ((n - 1) * SPLIT_LINES + 1, n * SPLIT_LINES)}
+            return {"part": n, "lines": "%d-%d" % ((n - 1) * SPLIT_LINES + 1, n * SPLIT_LINES),
+                    **({"caution": SCAN_CAUTION} if by_model else {})}
         out: dict = {"page": n}
         if printed:
             out["printed_page"] = printed

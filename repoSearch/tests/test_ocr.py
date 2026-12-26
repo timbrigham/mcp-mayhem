@@ -245,3 +245,61 @@ def test_a_pdf_with_text_gets_no_file_and_a_foreign_file_is_left_alone(scan):
     with pytest.raises(SystemExit):
         go()
     assert (folder / "s.ocr.md").read_text(encoding="utf-8") == "mine" and not calls
+
+
+def test_a_page_without_an_answer_is_not_a_page_that_was_read(scan, capsys):
+    folder, calls, go = scan
+    go(read=lambda d: "```markdown\n```" if d == b"1" else "```\nx = 1\n```")
+    text = (folder / "s.ocr.md").read_text(encoding="utf-8")
+    assert ocr.pdf_texts(text, parse(text)[0]["sha256"]) == {3: "```\nx = 1\n```"}
+    assert capsys.readouterr().out.count("NO TEXT FOUND") == 1
+    assert go() == [] and len(calls) == 2           # a blank page is not read again each time
+    photo = ocr.render("T", [{"page": "4", "file": "a.jpg", "sha256": "0", "model": "m", "text": ""}])
+    assert ocr.pages_of(photo) == [("4", "[photo: a.jpg (not read)]\n", False)]
+
+
+def test_text_from_an_earlier_version_of_the_pdf_is_put_aside(scan):
+    folder, calls, go = scan
+    go()
+    before = (folder / "s.ocr.md").read_bytes()
+    (folder / "s.pdf").write_bytes(b"%PDF two")
+    go()
+    go()
+    kept = list(folder.glob("*.bak"))
+    assert [p.read_bytes() for p in kept] == [before]
+
+
+def test_a_byte_order_mark_from_an_editor_does_no_harm(scan):
+    folder, calls, go = scan
+    go()
+    p = folder / "s.ocr.md"
+    p.write_bytes(b"\xef\xbb\xbf" + p.read_bytes())
+    assert go() == [] and len(calls) == 2
+
+
+def test_a_file_in_use_for_a_moment_is_saved_after_all(scan, monkeypatch):
+    folder, calls, go = scan
+    real, refused = ocr.os.replace, []
+
+    def replace(a, b):
+        if len(refused) < 2:
+            refused.append(b)
+            raise PermissionError("in use")
+        return real(a, b)
+    monkeypatch.setattr(ocr.os, "replace", replace)
+    monkeypatch.setattr(ocr.time, "sleep", lambda s: None)
+    assert go() == [] and len(refused) == 2 and len(_pages(folder)) == 2
+
+
+def test_one_bad_pdf_does_not_stop_the_others(tmp_path):
+    seen = []
+
+    def one(p):
+        seen.append(p.name)
+        if p.name == "a.pdf":
+            raise SystemExit("not written by this program")
+        if p.name == "b.pdf":
+            raise RuntimeError("broken")
+        return []
+    bad = ocr.run_pdfs([tmp_path / n for n in ("a.pdf", "b.pdf", "c.pdf")], one)
+    assert seen == ["a.pdf", "b.pdf", "c.pdf"] and len(bad) == 2

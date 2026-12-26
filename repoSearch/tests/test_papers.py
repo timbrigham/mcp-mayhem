@@ -454,3 +454,68 @@ def test_the_command_reads_a_real_pdf_and_the_index_uses_it(tmp_path):
     cfg.write_text(json.dumps({"roots": [{"name": "l", "path": str(tmp_path)}]}), encoding="utf-8")
     r = Papers(tmp_path / "p.sqlite3", cfg).search('"read 2"')
     assert _hits(r) == [("s.pdf", 2)]
+
+
+def test_copies_of_a_scan_added_together_keep_the_scan_text(lib):
+    for n in range(4):      # neighbours in the listing, so both are read before either is stored
+        lib.put("%da.pdf" % n, "", "one" + str(n))
+        lib.put("%db.pdf" % n, "", "one" + str(n))
+        _scan_text(lib, "%d%s.pdf" % (n, "ab"[n % 2]), p1="needle")
+    ix = lib.open()
+    assert ix.search("needle")["total"] == 4
+    ix.scan()
+    assert lib.open().search("needle")["total"] == 4
+
+
+def test_scan_text_goes_when_its_file_does_and_that_of_a_copy_is_used(lib):
+    for n in "az":
+        lib.put(n + ".pdf", "", "same")
+    md = _scan_text(lib, "z.pdf", p1="needle")
+    ix = lib.open()
+    assert ix.search("needle")["total"] == 1
+    (lib.folder / "z.pdf").unlink()
+    md.unlink()
+    assert ix.search("needle")["total"] == 0
+    lib.put("z.pdf", "", "same")
+    first, second = _scan_text(lib, "a.pdf", p1="thread"), _scan_text(lib, "z.pdf", p1="button")
+    got = [ix.search(w)["total"] for w in ("thread", "button")]
+    assert sorted(got) == [0, 1]
+    (first if got[0] else second).unlink()
+    assert [ix.search(w)["total"] for w in ("thread", "button")] == got[::-1]
+
+
+def test_a_page_the_model_gave_nothing_for_keeps_its_own_text_and_flag(lib):
+    lib.put("s.pdf", "Tiny heading", "")
+    _scan_text(lib, "s.pdf", p1="```markdown\n```", p2="needle")
+    s = lib.open().search("tiny")
+    assert _hits(s) == [("s.pdf", 1)] and "caution" not in s["results"][0]
+    assert s["searched"]["pdf_pages_unreadable"] == {"little_text": 1}
+    assert s["searched"]["pdf_pages_read_by_model"] == 1
+
+
+def test_scan_text_without_its_pdf_still_carries_the_caution(lib):
+    lib.put("s.pdf", "")
+    _scan_text(lib, "s.pdf", p1="needle")
+    (lib.folder / "s.pdf").unlink()
+    ix = lib.open()
+    r = ix.search("needle")
+    assert r["results"][0]["caution"] == mod.SCAN_CAUTION
+    assert r["searched"]["pdf_pages_read_by_model"] == 0
+    assert ix.read("s.ocr.md", 1)["content"][0]["caution"] == mod.SCAN_CAUTION
+
+
+def test_ones_own_file_with_that_name_is_searched_like_any_other(lib):
+    lib.put("s.pdf", "body" + FILL)
+    lib.put("s.ocr.md", "my own needle")
+    r = lib.open().search("needle")
+    assert _hits(r) == [("s.ocr.md", 1)] and "caution" not in r["results"][0]
+
+
+def test_scan_text_saved_by_an_editor_or_damaged(lib):
+    lib.put("s.pdf", "", "")
+    md = _scan_text(lib, "s.pdf", p1="needle", p2="other")
+    md.write_bytes(b"\xef\xbb\xbf" + md.read_bytes())
+    ix = lib.open()
+    assert _hits(ix.search("needle")) == [("s.pdf", 1)]
+    md.write_bytes(md.read_bytes().replace(b'"page": 2', b'"page": "2"'))
+    assert ix.search("needle")["total"] == 0        # not used, and no other search fails
