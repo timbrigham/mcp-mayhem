@@ -254,6 +254,7 @@ def test_a_page_without_an_answer_is_not_a_page_that_was_read(scan, capsys):
     assert ocr.pdf_texts(text, parse(text)[0]["sha256"]) == {3: "```\nx = 1\n```"}
     assert capsys.readouterr().out.count("NO TEXT FOUND") == 1
     assert go() == [] and len(calls) == 2           # a blank page is not read again each time
+    assert not ocr.has_text("```markdown ```") and ocr.has_text("```Theorem 1```")
     photo = ocr.render("T", [{"page": "4", "file": "a.jpg", "sha256": "0", "model": "m", "text": ""}])
     assert ocr.pages_of(photo) == [("4", "[photo: a.jpg (not read)]\n", False)]
 
@@ -282,6 +283,14 @@ def test_an_empty_answer_never_replaces_text(scan, folder):
     run(folder, "T", _reader([]), "m@1")
     photos = _texts(folder)
     assert len(run(folder, "T", lambda d: "", "m@2")) == 3 and _texts(folder) == photos
+
+
+def test_an_empty_answer_saved_by_an_earlier_version_is_tried_again(folder):
+    run(folder, "T", _reader([]), "m@1")
+    p = folder / "OCR.md"
+    p.write_bytes(p.read_bytes().replace(b"text of p042.jpg", b""))
+    calls = []
+    assert run(folder, "T", _reader(calls), "m@1") == [] and calls == [b"p042.jpg"]
 
 
 def test_a_page_number_changed_to_text_does_not_stop_the_command(scan):

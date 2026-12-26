@@ -76,7 +76,8 @@ def parse(text: str) -> list[dict]:
 def has_text(answer: str) -> bool:
     """False for an answer without a word or number in it. For a blank page the model gives an empty
     code fence, "```markdown" and "```"; for a printed one that it missed it could give the same."""
-    return any(ch.isalnum() for ch in re.sub(r"^\s*```\w*\s*$", "", answer, flags=re.M))
+    return any(ch.isalnum() for ch in re.sub(r"^\s*```\w*\s*(```\s*)?$", "", answer,
+                                                 flags=re.M))
 
 
 def _save(target: Path, text: str) -> None:
@@ -185,7 +186,7 @@ def run(folder: Path, title: str, reader=read_photo, model: str | None = None) -
     index = folder / "INDEX.md"
     labels = page_labels(names, index.read_text(encoding="utf-8") if index.exists() else "")
     model = model or model_id()
-    held = {s["sha256"]: s for s in parse(old) if "not_read" not in s}
+    held = {s["sha256"]: s for s in parse(old) if "not_read" not in s and has_text(s["text"])}
     sha = {n: hashlib.sha256((folder / n).read_bytes()).hexdigest() for n in names}
     # Text already read from these exact bytes stays until something replaces it, also when the
     # model has changed since: a stopped job, or a new model that fails, must not lose it.

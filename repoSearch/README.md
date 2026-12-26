@@ -144,8 +144,9 @@ subfolder of one.
 The text goes to `<scan>.ocr.md` beside the PDF, and the PDF is not changed. In a search such a page is an
 ordinary page of its PDF, with a `caution` and without a `printed_page`, and `searched` counts it in
 `pdf_pages_read_by_model`. A page with usable text of its own keeps it. A page for which the model failed
-or gave no text stays listed as `little_text` or `garbled`. One that gave no text can simply be blank, so
-it is not tried again until the model is updated.
+or gave no text stays listed as `little_text` or `garbled`, unless text from an earlier run is there to
+keep. One that has never given any text can simply be blank, so it is not tried again until the model is
+updated.
 
 **Never quote this text either.** What the photo section says about copyright and about running it again
 holds here too. Do not edit the `.ocr.md` file while the command runs: it would overwrite your change. If

@@ -322,16 +322,21 @@ class Papers:
         return texts, hashlib.sha256(json.dumps([2, ordered]).encode()
                                      ).hexdigest()[:16] if texts else ""
 
-    def _copies_scan(self, c, sha: str, root: str, path: str) -> list[tuple[dict[int, str], str]]:
-        """_scan_pages of the other places in the library that hold this same PDF."""
+    def _copies_scan(self, c, sha: str, root: str, path: str) -> list[tuple[dict[int, str],
+                                                                               Optional[str]]]:
+        """_scan_pages of the other places in the library that hold this same PDF. The digest is
+        None for one that cannot be looked at now: in use, or in a folder that is not there."""
         folders, out = dict(self.roots), []
         for r, p in c.execute(
                 "SELECT f.root, f.path FROM files f JOIN docs d ON d.id=f.doc_id WHERE d.sha=? AND "
                 "NOT (f.root=? AND f.path=?) ORDER BY 1, 2", (sha, root, path)).fetchall():
+            if r not in folders:
+                continue
             try:
-                out.append(self._scan_pages(folders[r] / p, sha))
-            except (OSError, KeyError):
-                pass
+                out.append(({}, None) if r in self._root_error else
+                           self._scan_pages(folders[r] / p, sha))
+            except OSError:
+                out.append(({}, None))
         return out
 
     def _pdf_pages(self, data: bytes, sha: str) -> list[str]:
@@ -386,9 +391,14 @@ class Papers:
             if row and busy:
                 return out                          # what is indexed stays until then
             if out["kind"] == "pdf":                # copies of one PDF share one entry
-                for other, digest in self._copies_scan(c, sha, root, path):
-                    if row and digest and digest == row[1]:
+                copies = self._copies_scan(c, sha, root, path)
+                if row and row[1] and out["scan"] != row[1]:
+                    held = {digest for _, digest in copies}
+                    if row[1] in held or None in held:
+                        if row[1] not in held:
+                            out["size"] = None      # it may come from that one: look again later
                         return out                  # what is indexed is still in the library
+                for other, digest in copies:
                     if digest and not texts:
                         texts, out["scan"] = other, digest
             if row and row[1] == out["scan"]:
@@ -430,8 +440,11 @@ class Papers:
                         "WHERE sha=?", ("v%d %%" % EXTRACT_VERSION, d["sha"])).fetchone()
         # Two copies of one PDF can be read at the same time, before either is stored. The second
         # must not replace scan text that the first brought in: nothing would ever notice.
-        kept = row and row[1] and row[2] and any(
-            digest == row[1] for _, digest in self._copies_scan(c, d["sha"], d["root"], d["path"]))
+        held = {digest for _, digest in self._copies_scan(c, d["sha"], d["root"], d["path"])} \
+            if "pages" in d and row and row[1] and row[2] else set()
+        kept = held and (row[1] in held or None in held)
+        if kept and row[1] not in held:
+            d["size"] = None
         if "pages" in d and not kept:
             if row:
                 self._drop_doc(c, row[0])

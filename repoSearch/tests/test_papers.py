@@ -553,3 +553,35 @@ def test_scan_text_from_a_folder_no_longer_configured_goes(lib, tmp_path):
     assert lib.open().search("needle")["total"] == 1
     roots("one")
     assert lib.open().search("needle")["total"] == 0
+
+
+@pytest.mark.parametrize("why", ["in use", "folder away"])
+def test_a_copy_that_cannot_be_looked_at_does_not_cost_the_scan_text(lib, tmp_path, monkeypatch, why):
+    lib.put("two/z.pdf", "", "same")
+    md = _scan_text(lib, "two/z.pdf", p1="needle")
+    (lib.folder / "one").mkdir()
+    (tmp_path / "papers.json").write_text(json.dumps({"roots": [
+        {"name": n, "path": str(lib.folder / n)} for n in ("one", "two")]}), encoding="utf-8")
+    ix = lib.open()
+    assert ix.search("needle")["total"] == 1
+    lib.put("one/a.pdf", "", "same")
+    if why == "in use":
+        real = mod.ocr.pdf_texts
+
+        def in_use(*a):
+            raise PermissionError("in use")
+        monkeypatch.setattr(mod.ocr, "pdf_texts", in_use)
+    else:
+        (lib.folder / "two").rename(lib.folder / "away")
+    assert ix.search("needle")["total"] == 1
+    if why == "in use":
+        monkeypatch.setattr(mod.ocr, "pdf_texts", real)
+    else:
+        (lib.folder / "away").rename(lib.folder / "two")
+    r = ix.search("needle")
+    assert r["total"] == 1 and r["results"][0]["same_bytes_at"]
+    md.unlink()                                     # and it still goes when the text does
+    assert ix.search("needle")["total"] == 0
+    ix.scan()
+    assert not [1 for c in [sqlite3.connect(ix.db_path)] for _ in c.execute(
+        "SELECT 1 FROM files WHERE size IS NULL")]  # nothing is left to be read again and again
