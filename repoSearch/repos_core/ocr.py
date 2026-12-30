@@ -128,7 +128,7 @@ def render(title: str, sections: list[dict]) -> str:
 
 
 class NotAvailable(SystemExit):
-    """The OCR service cannot be used now, which is about no page and no file: the job stops."""
+    """The OCR service answered 503: the job stops, other PDFs included."""
 
 
 def _settings() -> dict:

@@ -9,7 +9,7 @@ LeanExplore is third-party code that holds two language models, about 4 GB of GP
 Here it runs in a container inside its own Hyper-V VM, with a share of the host's graphics card.
 A small front door on the host starts that VM when a search arrives and shuts it down after ten
 idle minutes, which returns the GPU memory without relying on the code in the container to let it go.
-The shutdown is a normal guest shutdown; one that fails is tried again and shown in `status`.
+The shutdown is `Stop-VM -Force`; if it fails and the VM is still running, it is tried again and `status` says so.
 
 **Measured 2026-12-30** (RTX 4070 SUPER, Windows 11 Pro, 10 GB VM):
 
@@ -47,8 +47,8 @@ Either service starts the VM, and it stays up until both have been idle. A page 
 
 - **Card too full for the model:** the call is refused with 503 and the reason, also when the free memory
   cannot be read. Which device Ollama then uses is not checked.
-- **503 means the service is not available**, so a script should stop. 403 and 413 are the front door's
-  own refusals; other errors come from Ollama.
+- **503 means no answer could be had from the service**, so a script should stop. A page that takes over
+  280 s gives 503 too. 400, 403 and 413 can be the front door's own refusals; Ollama's errors keep their code.
 - **No other Ollama call passes**, so nothing can be pulled or deleted this way. Requests that carry a
   browser's headers are refused.
 
@@ -62,7 +62,7 @@ adds 3.4 GB to the host's GPU use in both.
 - **First call after a quiet spell** waits for the VM to boot and the models to load.
 - **Card already busy** (less than `LEANEXPLORE_GPU_NEEDS_MB` free on the host when the models load):
   the models go on the CPU until the next shutdown. `status` shows which device is in use, read
-  from the model itself.
+  from the embedding model.
 - **Queries stay here.** The HTTP call log is forced off, and the service in `backend/serve.py` never
   logs request text or returns it in an error.
 - **Other VMs are safe.** The VM's Notes must contain `leanexplore-backend`; without it, every

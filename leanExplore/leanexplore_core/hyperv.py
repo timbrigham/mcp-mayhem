@@ -114,8 +114,8 @@ class HyperVBackend:
 class OcrService:
     """Ollama with one OCR model, in its own container in the same VM.
 
-    ⛔ NEVER ON THE HOST INSTEAD, AND NOT STARTED WITHOUT ROOM ON THE CARD. A page takes seconds there
-    and minutes on the CPU, so a full card, or one that cannot be read, is a refusal."""
+    ⛔ NEVER ON THE HOST INSTEAD, AND NOT STARTED WITHOUT ROOM ON THE CARD. A page takes seconds there,
+    and the CPU is not a substitute, so a full card, or one that cannot be read, is a refusal."""
 
     name = "OCR"
 

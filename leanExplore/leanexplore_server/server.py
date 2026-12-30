@@ -124,7 +124,7 @@ async def _ocr_route(request: Request, path: str) -> JSONResponse:
     """OCR for local scripts, in the shape of Ollama's own API. 503 means the service is not
     available, so stop; any other error is about this one page."""
     # A web page in the user's browser can reach a loopback port. It sends Origin, a foreign Host, or
-    # (an <img> sends neither, and would start the VM) the Sec-Fetch headers that only browsers add.
+    # (an <img> sends neither, and would start the VM) the Sec-Fetch headers that browsers add.
     if any(h == "origin" or h.startswith("sec-fetch-") for h in request.headers) or request.url.hostname not in ("127.0.0.1", "localhost"):
         return JSONResponse({"error": "local programs only"}, 403)
     body = None

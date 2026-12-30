@@ -130,7 +130,7 @@ photos, 10 could not be read at first, and 2 still could not after retries at a 
 halves.
 
 `OCR.md` is a plain-text copy of the pages. If the book is under copyright, keep that folder private too.
-The model runs on this computer, or in the VM that `ocr_url` names, but whatever client asks for a page receives its text.
+The model runs on this computer, or wherever `ocr_url` points, and the page images are sent there. Also, whatever client asks for a page receives its text.
 
 ### Scanned PDFs
 
