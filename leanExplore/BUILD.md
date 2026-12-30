@@ -4,10 +4,11 @@ From a stock Ubuntu 24.04 image to a working search server. The commands on Wind
 from this folder (`leanExplore`). `backend/` holds what runs in the VM, `backend/host/` what runs on
 Windows.
 
-> **Status, 2026-12-30.** The VM measured in the [README](README.md) was built with these steps typed by
-> hand. The scripts collect them, with three changes: the driver source is pinned, the models are
-> downloaded inside the VM instead of copied from Windows, and the memory is 10 GB from the start. **No VM
-> has been built with the scripts from start to finish yet.**
+**Tested 2026-12-30** by building a second VM with these steps, OCR included, on Windows 11 Pro with an RTX
+4070 SUPER. It took about 20 minutes, downloads included. The base image was Ubuntu's Azure one, set to read the
+seed disk as described below, so the generic image itself is untested. With the VM off, the first search took
+24 s and later ones about 0.6 s. With the idle limit set to 2 minutes, it shut down and gave the graphics
+memory back.
 
 ## What you need
 
@@ -15,7 +16,7 @@ Windows.
 - An NVIDIA card with about 5 GB free. Built and measured on an RTX 4070 SUPER with 12 GB.
 - WSL installed (`wsl --install --no-distribution`). Only its GPU library files are used.
 - Python 3.11 or later, with `pip install "mcp>=1.27,<2" pycdlib`. Version 2 of `mcp` does not work here.
-- 10 GB of memory while the VM runs, and about 40 GB of disk.
+- 10 GB of **free** memory whenever the VM runs, or it will not start. About 40 GB of disk: the VM's disk file is 38 GB here.
 - About 10 GB of downloads for search, and 6 GB more for OCR.
 - **An Ubuntu 24.04 server cloud image as a `.vhd` or `.vhdx`.** Its cloud-init must read a NoCloud seed
   disk. Ubuntu's generic image does; one made for Azure looks only for Azure's settings until
@@ -32,7 +33,7 @@ powershell -ExecutionPolicy Bypass -File backend\host\create_vm.ps1 -BaseImage D
 ```
 
 It makes `C:\Hyper-V\leanexplore`, a login key for this VM only, and a VM with a share of the card. It
-refuses to reuse a name or folder, so after a failed try, remove both as at the end of this page. The first boot installs packages and takes a few minutes.
+refuses to reuse a name or folder, so after a failed try, remove both as at the end of this page. The first boot also installs packages, which took under a minute here.
 
 The steps below use this shorthand:
 
@@ -63,7 +64,7 @@ ssh -F $cfg lx 'sudo bash app/build_dxgkrnl.sh /usr/src/wsl2-kernel && ls -l /de
 ssh -F $cfg lx 'cd app && docker build --target torch -t lx-torch -f Containerfile . && docker run --rm --network none --read-only --tmpfs /tmp --cap-drop ALL --device /dev/dxg -v /usr/lib/wsl:/usr/lib/wsl:ro lx-torch python /app/gputest.py'
 ```
 
-The last line must say `matches cpu: True | half precision: True`. **If it fails, stop here:** everything after this depends on it.
+The last line must say `matches cpu: True | half precision: True`. A warning about NumPy before it does no harm. **If it fails, stop here:** everything after this depends on it.
 
 ## 4. The search service
 
@@ -120,8 +121,8 @@ come after about half a minute. After ten idle minutes, `Get-VM leanexplore` sho
 **Stop the front door first,** and start it again afterwards. It shuts down any running `leanexplore` VM that
 it has not been asked to use for ten minutes, also one that you started by hand.
 
-- **After every NVIDIA update on Windows:** start the VM, run `copy_driver.ps1`, restart the VM, and with
-  OCR run `fill_ocr_cache.sh` again after reading a page.
+- **After every NVIDIA update on Windows:** start the VM, run `copy_driver.ps1`, and restart the VM. With OCR,
+  then start the front door, read a page through it, and run `fill_ocr_cache.sh` while the VM is still up.
 - **Updates in the VM are off,** because a shutdown could land in the middle of one. Run them by hand. A new
   kernel gets the driver rebuilt by DKMS; a kernel newer than 6.8 may need changes to it.
 
@@ -131,6 +132,7 @@ it has not been asked to use for ten minutes, also one that you started by hand.
 |---|---|
 | `ssh` cannot log in after the first boot | the image did not read the seed disk: see the last point under "What you need" |
 | `ssh` says the host key changed | the seed disk was taken out before `prepare_vm.sh` ran |
+| `Start-VM` says it cannot allocate memory | less than 10 GB is free on Windows |
 | the driver does not build | the VM still runs another kernel: `uname -r` |
 | `nvidia-smi` fails after a Windows driver update | the copied files are the old driver's: run `copy_driver.ps1` |
 | the search container restarts again and again | `docker logs leanexplore`; the VM may have less than 10 GB |
