@@ -82,6 +82,7 @@ EXPECTED_CLASSES = {
     "_recover_interrupted_merge:operational": 2, "_require_clean:operational": 1,
     "_require_current_freeze:gate": 2, "_require_inventory:gate": 3,
     "_require_inventory:operational": 1, "_target:operational": 1, "_target:policy": 1,
+    "_resolve_push_commit:operational": 2, "_resolve_push_commit:policy": 3,
     "attest:gate": 1, "branch_delete:operational": 1, "branch_delete:policy": 1,
     "commit:gate": 1, "commit:operational": 2, "guard_tier1:policy": 1,
     "merge:operational": 1, "preflight:operational": 2, "pull_request:operational": 1,

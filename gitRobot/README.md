@@ -205,6 +205,12 @@ and `rev-parse --git-dir`, which only prints the path.
 A push branch name starting with `-` or `+`, containing `:`, or under `private/` is refused,
 and the name must be an existing local branch, because refspec syntax can express a force push.
 
+`push(branch, commit=<id>)` publishes the branch only up to that commit. `commit` takes a commit
+id and nothing else. The commit must already be on the local branch and not yet on the remote,
+the ledger is asked about the range ending at that commit, and the push is never forced. The
+pre-push hook runs as usual, but any check in it that reads `HEAD` or the working tree sees the
+later commits too.
+
 The repository is fixed at startup by `GITROBOT_REPO`. There is no repository argument:
 accepting one would turn this into a git proxy for every checkout on the machine.
 

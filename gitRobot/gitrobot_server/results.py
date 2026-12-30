@@ -31,6 +31,13 @@ class Result(TypedDict):
     ok: bool
 
 
+class HeldBack(TypedDict):
+    """push(commit=...): commits on the local branch above the pushed one, newest first."""
+    total: int | None               # None: could not be listed
+    commits: list[str]
+    truncated: bool
+
+
 class ReceiptResult(Result, total=False):
     """What every MEDIATED (Tier 2) operation returns — `_receipt` plus its per-tool extras.
 
@@ -45,6 +52,10 @@ class ReceiptResult(Result, total=False):
     tree: dict[str, Any]
     gates: list[dict[str, Any]]
     # -- per-tool extras, all conditional
+    # push(commit=...) only: the commit that was sent (`head` is the checkout's HEAD), and the
+    # commits it left unpublished
+    pushed_commit: str
+    held_back: HeldBack
     output: str
     # ⭐ WHAT THE CALLER NEEDS TO KNOW ABOUT `output`, BECAUSE IT IS BOUNDED. Added
     # 2026-09-09 with `_bound_receipt_output`. `output_bytes` prices the FULL text the
@@ -230,6 +241,8 @@ class PushStatusResult(Result, total=False):
     state: str
     run_id: str
     branch: str
+    # push(commit=...) only: the commit that was sent. `head` is the checkout's HEAD.
+    pushed_commit: str
     head: str
     # ⚠ TWO DIFFERENT INSTANTS, TWO NAMES, NEVER ONE. `ts` is when the run CONCLUDED and appears
     # on the terminal states; `started_at` is when it BEGAN and appears on `running` and `died`.

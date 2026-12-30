@@ -38,7 +38,7 @@ server.
 | `commit_status(run_id?)` | 2 | `running`, `concluded` (read `decision`), `died` or `none` for one commit, or the latest |
 | `preflight(reason?)` | 2 | starts the `pre-push` pipeline without pushing; returns at once |
 | `preflight_status()` | 2 | `running`, `passed`, `failed`, `died` or `none` for the current HEAD |
-| `push(branch, reason, repo_mode?)` | 2 | on the main repo, refused unless verdictLedger reports the range satisfies the admission set. Returns a `run_id` at once. |
+| `push(branch, reason, repo_mode?, commit?)` | 2 | on the main repo, refused unless verdictLedger reports the range satisfies the admission set. Returns a `run_id` at once. `commit` publishes only up to that commit id. |
 | `push_status()` | 2 | `none`, `running`, `allowed`, `failed` or `died` for the last push; a `failed` run carries git's transcript |
 | `fetch(prune?, reason?, repo_mode?)` | 2 | update remote-tracking refs |
 | `switch(branch, create?, reason?)` | 2 | refused while dirty |

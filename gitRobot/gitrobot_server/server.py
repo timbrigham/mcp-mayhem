@@ -422,9 +422,18 @@ async def preflight_status() -> PreflightStatusResult:
 
 @mcp.tool(title='Push to the remote',
           annotations=ToolAnnotations(title='Push to the remote', readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True))
-async def push(branch: str, reason: str, repo_mode: str = "main") -> ReceiptResult:
-    """Push a branch. On the main repo: requires the verdictLedger INVENTORY for the CURRENT
-    HEAD to be satisfied, checked synchronously before the run starts.
+async def push(branch: str, reason: str, repo_mode: str = "main",
+               commit: str | None = None) -> ReceiptResult:
+    """Push a branch. On the main repo: requires the verdictLedger INVENTORY for the commits
+    being published to be satisfied, checked synchronously before the run starts.
+
+    commit=<id> publishes the branch only UP TO that commit and leaves later local commits
+    unpublished; the receipt names them in `held_back` and the commit in `pushed_commit`. Local
+    branch and files do not move. It must be a commit id (7+ hex characters, no names, HEAD~1 or
+    refspecs), already on the local branch, and not yet on the remote. That commit becomes the
+    end of the range, so it owes the full PUSH admission set: ask
+    can_push(rev_range='origin/<branch>..<id>'). Main repo only. The pre-push hook still runs,
+    and any check in it that reads HEAD or the working tree also sees the later commits.
 
     ⛔⛔ preflight() IS A PREVIEW, NOT A PRECONDITION, and this line said the opposite until
     2026-09-16. ZeroParadox read it as the contract — which it is, being the only surface a
@@ -469,7 +478,7 @@ async def push(branch: str, reason: str, repo_mode: str = "main") -> ReceiptResu
     are refused outright. The reason is recorded in the audit log, which is the only durable
     record of why a publication happened."""
     return await _guard("push", branch, reason=reason, repo_mode=repo_mode,
-                        wait=False)
+                        commit=commit, wait=False)
 
 
 @mcp.tool(title='The admission set, and nothing else',

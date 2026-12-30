@@ -1609,9 +1609,18 @@ class GitRobot:
                         "⚠ Thread liveness cannot be read across processes: if that pid is "
                         "still alive the run may be too. Check the pid before re-running."}
 
-    def push(self, branch: str, *, reason: Optional[str] = None,
+    def push(self, branch: str, *, commit: Optional[str] = None,
+             reason: Optional[str] = None,
              repo_mode: str = "main", wait: bool = True) -> dict:
         """Push a branch. On the main repo, only if verdictLedger says so.
+
+        ``commit`` publishes the branch only UP TO that commit id and holds back what is above
+        it (Tim, 2026-12-29). Local refs and the working tree do not move. It is a commit id and
+        never a refspec: `_resolve_push_commit` decides what is accepted, the ledger is asked
+        about the range ending at THAT commit, and gitRobot builds the refspec itself, unforced.
+        ⚠ The pre-push hook receives the right range on stdin, but anything in it that reads
+        HEAD or the working tree still sees the held-back commits. The ledger answer is what
+        speaks for the pushed commit.
 
         ⚠⚠ THE GIT PUSH RUNS ON A WORKER THREAD AND THIS RETURNS A ``run_id``. Poll
         ``push_status()``. `preflight` has had this shape since 2026-08-22 and its
@@ -1700,6 +1709,8 @@ class GitRobot:
                 refusal_class=("policy" if branch.startswith("+") or ":" in branch
                                else "operational"),
             )
+        if commit is not None:
+            args["commit"] = commit
         if not reason:
             raise self._refuse(
                 "push", args,
@@ -1709,6 +1720,16 @@ class GitRobot:
                 "happened.",
                 target=target, refusal_class="operational"
             )
+
+        # `pushed` is None for a whole-branch push. When set it is a FULL commit id, and every
+        # step below that asks "which hash?" must use it: HEAD is a different commit here.
+        pushed = None
+        held_back = None
+        if commit is not None:
+            pushed = self._resolve_push_commit(target, branch, commit, args,
+                                               reason=reason, repo_mode=repo_mode)
+            args["commit"] = pushed
+            held_back = self._held_back(target, branch, pushed)
 
         gates = None
         # ⚠⚠ THERE IS NO PREFLIGHT PRECONDITION, AND ITS REMOVAL IS THE POINT.
@@ -1731,7 +1752,8 @@ class GitRobot:
 
         inv = None
         if repo_mode == "main":
-            inv = self._require_inventory(branch, args, reason=reason, target=target)
+            inv = self._require_inventory(branch, args, reason=reason, target=target,
+                                          commit=pushed)
 
         # ⚠ ONE PUSH AT A TIME, same reason `preflight` refuses a second run: two
         # concurrent pushes of one branch race, and the audit could not say which
@@ -1834,7 +1856,11 @@ class GitRobot:
             # control is added and the next person to add one will not revisit this number.
             # ⚠ THE NUMBER LIVES AT MODULE SCOPE so `status.in_flight` can quote the cap that
             # actually bounds this call rather than a copy of it — see `PUSH_TIMEOUT`.
-            result = target.run(["push", "origin", branch], timeout=PUSH_TIMEOUT,
+            # ⛔ THE ONLY PLACE A REFSPEC IS BUILT. `pushed` is a full object id and `branch` has
+            # been proven to be a local branch, so no caller text reaches git as syntax. There is
+            # no leading '+', so the remote still rejects a non-fast-forward.
+            refspec = f"{pushed}:refs/heads/{branch}" if pushed else branch
+            result = target.run(["push", "origin", refspec], timeout=PUSH_TIMEOUT,
                                 env_extra={**gates_mod.hook_provenance_env("push", run_id),
                                            **self._admission_env("push")})
             # ⛔⛔ A NON-ZERO `git push` DOES NOT ESTABLISH THAT NOTHING WAS PUBLISHED, AND THIS
@@ -1861,7 +1887,7 @@ class GitRobot:
             # if we guess failed — and the remote can simply be consulted.
             published = None
             if not result.ok:
-                published = self._remote_has(target, branch, target.head())
+                published = self._remote_has(target, branch, pushed or target.head())
             decision = "allowed" if result.ok else "failed"
             # ⛔⛔ ON EVERY PUSH RECEIPT, NOT ONLY THE ASYNC ONE. The first cut of this field put
             # it on the `wait=False` return and the audit row and MISSED the receipt `_do_push`
@@ -1876,6 +1902,9 @@ class GitRobot:
                      "not_published": not_published}
             if integrated is not None:
                 extra["integrated"] = integrated
+            if pushed:
+                extra["pushed_commit"] = pushed
+                extra["held_back"] = held_back
             if published is True:
                 # ⚠ The DECISION stays `failed`: git failed, and an audit row must record the
                 # operation that happened rather than the one we wish had. What changes is that
@@ -1932,6 +1961,7 @@ class GitRobot:
                 # cannot tell a caller where the branch is going. See the audit row above.
                 "remote_url": remote_url,
                 "integrated": integrated,
+                **({"pushed_commit": pushed, "held_back": held_back} if pushed else {}),
                 "inventory": None if inv is None else inv.get("line"),
                 "note": ("the push is running in the background; poll push_status(). The "
                          "pre-push hook re-runs the full pipeline as the backstop, measured "
@@ -1939,6 +1969,73 @@ class GitRobot:
                          "LLM calls inside it, not a constant: measured over 47 recorded runs, "
                          "median 672s, min 26s, max 1800s (the budget, i.e. a timeout). Read a "
                          "receipt, never this sentence, for what a given run cost.")}
+
+    def _resolve_push_commit(self, target, branch: str, commit: Any, args: dict, *,
+                             reason: Optional[str], repo_mode: str) -> str:
+        """The full id of the commit to publish on `branch`, or a refusal.
+
+        Accepted only when it is a commit ID (never a name or an expression), it is already on
+        the local branch, and the remote branch does not hold it yet.
+        """
+        if repo_mode != "main":
+            raise self._refuse(
+                "push", args,
+                f"a chosen commit can only be pushed on the main repo, not {repo_mode!r}: a "
+                f"nested push first merges the remote in, so it always publishes the branch tip.",
+                "Push the nested repo without `commit`, or drop repo_mode.",
+                reason=reason, target=target, refusal_class="policy")
+        full = ""
+        if isinstance(commit, str) and re.fullmatch(r"[0-9a-fA-F]{7,64}", commit):
+            full = target.run(["rev-parse", "--verify", "--quiet",
+                               f"{commit}^{{commit}}"]).stdout.strip()
+        else:
+            raise self._refuse(
+                "push", args,
+                f"{commit!r} is not a commit id. A name, an expression such as HEAD~1, and "
+                f"refspec syntax ('+', ':') are not accepted here.",
+                "Pass 7 or more hex characters of the commit's id, best the full id from "
+                "read(op='log'), with the branch named separately in `branch`.",
+                reason=reason, target=target, refusal_class="policy")
+        # ⚠ THE PREFIX CHECK IS NOT REDUNDANT: git resolves a short hex string to a REF of that
+        # name before it tries an object id, so a branch called `abcdef1` would answer here.
+        if not full or not full.startswith(commit.lower()):
+            raise self._refuse(
+                "push", args,
+                f"{commit!r} does not identify one commit in this repository.",
+                "Pass the full id of an existing commit, from read(op='log').",
+                reason=reason, target=target, refusal_class="operational")
+        # ⛔ ON THE BRANCH, or any object here could be published under the branch's name,
+        # `private/*` work included.
+        if target.run(["merge-base", "--is-ancestor", full,
+                       f"refs/heads/{branch}"]).exit_code != 0:
+            raise self._refuse(
+                "push", args,
+                f"commit {full[:12]} is not on the local branch {branch!r}.",
+                f"Choose a commit that {branch!r} already contains: "
+                f"read(op='log', args=['origin/{branch}..{branch}']) lists the unpublished ones.",
+                reason=reason, target=target, refusal_class="policy")
+        # ⚠ An empty range is answered `allowed: true` by the ledger ("nothing is being
+        # promoted"), so an already-published commit must be named here, not passed through.
+        remote_ref = f"refs/remotes/origin/{branch}"
+        if (target.run(["rev-parse", "--verify", "--quiet", remote_ref]).exit_code == 0
+                and target.run(["merge-base", "--is-ancestor", full,
+                                remote_ref]).exit_code == 0):
+            raise self._refuse(
+                "push", args,
+                f"origin/{branch} already contains {full[:12]}, so there is nothing to push.",
+                f"Choose a commit listed by read(op='log', "
+                f"args=['origin/{branch}..{branch}']).",
+                reason=reason, target=target, refusal_class="operational")
+        return full
+
+    def _held_back(self, target, branch: str, pushed: str, *, limit: int = 20) -> dict:
+        """The commits on local `branch` above `pushed`: what this push does NOT publish."""
+        listed = target.run(["rev-list", f"{pushed}..refs/heads/{branch}"])
+        if not listed.ok:
+            return {"total": None, "commits": [], "truncated": False}
+        commits = listed.stdout.split()
+        return {"total": len(commits), "commits": commits[:limit],
+                "truncated": len(commits) > limit}
 
     def _integrate_remote(self, target, branch: str, args: dict, *,
                           reason: Optional[str]) -> dict:
@@ -2054,6 +2151,13 @@ class GitRobot:
             return False          # the remote answered and has no such branch
         return line.split()[0].strip() == head
 
+    @staticmethod
+    def _pushed_commit_of(started: dict) -> dict:
+        """`pushed_commit` for a chosen-commit push, nothing for a whole-branch one. Without it
+        `head` is the only hash shown, and for these pushes that is not what was sent."""
+        commit = (started.get("args") or {}).get("commit")
+        return {"pushed_commit": commit} if commit else {}
+
     def push_status(self) -> dict:
         """Where the last started push got to. The sibling of `preflight_status`.
 
@@ -2073,6 +2177,7 @@ class GitRobot:
             if record.get("decision") in ("allowed", "failed"):
                 return {"state": record["decision"], "run_id": run_id,
                         "branch": started.get("args", {}).get("branch"),
+                        **self._pushed_commit_of(started),
                         # ⚠ From the STARTED row, which is where it was resolved — reading it
                         # again now would price the remote as it is TODAY against a push that
                         # happened earlier, which is the wrong-object shape this field exists
@@ -2093,6 +2198,7 @@ class GitRobot:
         if alive:
             return {"state": "running", "run_id": run_id,
                     "branch": started.get("args", {}).get("branch"),
+                    **self._pushed_commit_of(started),
                     "head": started.get("head"),
                     "remote_url": started.get("remote_url"),
                     # ⭐⭐ WHEN IT STARTED, ADDED 2026-09-21, AND ITS ABSENCE WAS THE WHOLE GAP.
@@ -2111,6 +2217,7 @@ class GitRobot:
                              "29-commit arc are not the same wait.")}
         return {"state": "died", "run_id": run_id,
                 "branch": started.get("args", {}).get("branch"),
+                **self._pushed_commit_of(started),
                 "head": started.get("head"),
                 # ⚠ SAME REASON AS THE `running` BRANCH, and here it also dates the loss: a
                 # caller deciding whether to ask the remote wants to know how long ago this was.
@@ -2365,7 +2472,7 @@ class GitRobot:
                 pass
         return removed
 
-    def _push_range(self, branch: str, target) -> str:
+    def _push_range(self, branch: str, target, commit: Optional[str] = None) -> str:
         """What this push will PUBLISH, as a git range expression.
 
         ⚠⚠ THE RANGE, NOT HEAD, and the difference is the whole point of this method.
@@ -2380,14 +2487,18 @@ class GitRobot:
         REMOTE. `origin/<branch>..<branch>` would fail to resolve, and the tempting
         fallback — "just check HEAD" — is the quiet fail-open: a brand-new branch is
         exactly when the most unexamined history lands at once.
+
+        `commit` ends the range at that commit instead of the branch tip.
         """
+        tip = commit or branch
         remote = f"origin/{branch}"
         known = target.run(["rev-parse", "--verify", "--quiet", remote])
         if known.ok and known.output.strip():
-            return f"{remote}..{branch}"
-        return f"{branch} --not --remotes=origin"
+            return f"{remote}..{tip}"
+        return f"{tip} --not --remotes=origin"
 
-    def _require_inventory(self, branch: str, args: Any, *, reason, target) -> dict:
+    def _require_inventory(self, branch: str, args: Any, *, reason, target,
+                           commit: Optional[str] = None) -> dict:
         """THE HARD CONTRACT: refuse unless the ledger says every admission key is
         green for the EXACT hash being pushed.
 
@@ -2402,13 +2513,13 @@ class GitRobot:
         answer is recomputed. A commit between preflight and push already
         invalidates preflight, so the inventory must be at least as strict.
         """
-        head = target.head()
+        head = commit or target.head()
         if not head:
             raise self._refuse(
                 "push", args, "cannot resolve HEAD, so there is no hash to evaluate.",
                 "Commit something first.", reason=reason, target=target, refusal_class="operational")
 
-        rev_range = self._push_range(branch, target)
+        rev_range = self._push_range(branch, target, commit)
         try:
             inv = ledger_client.can_push(rev_range)
         except ledger_client.LedgerUnreachable:

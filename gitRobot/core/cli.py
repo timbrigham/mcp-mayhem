@@ -63,7 +63,7 @@ def cmd_push(args) -> int:
     # ⚠ Blocks by default (engine `wait=True`): the CLI has neither the 300s call window
     # nor the supervisor health poll, and an exit code that reported success for a push
     # still running would be worse than a slow command. Only the MCP tool opts out.
-    result = _robot(args).push(args.branch, reason=args.reason,
+    result = _robot(args).push(args.branch, reason=args.reason, commit=args.commit,
                                repo_mode=args.repo_mode)
     _emit(result)
     return 0 if result.get("ok", True) else 1
@@ -217,6 +217,8 @@ def build_parser() -> argparse.ArgumentParser:
     u = sub.add_parser("push", help="push a branch (requires a passing preflight for HEAD)")
     u.add_argument("branch")
     u.add_argument("--reason", required=True)
+    u.add_argument("--commit", default=None,
+                   help="publish the branch only up to this commit id")
     u.set_defaults(func=cmd_push)
 
     w = sub.add_parser("worktree", help="private throwaway checkouts")
