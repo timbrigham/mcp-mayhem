@@ -13,7 +13,7 @@ The manifest is machine-specific and deliberately untracked. Create yours from t
     Copy-Item .\mcp-servers.sample.json .\mcp-servers.json
 
 The sample ships entries for this repo's servers (`sjv` on 8000, `gitRobot` on 8010,
-`verdictLedger` on 8011, and the others on 8012 to 8017). Edit it for your machine, then
+`verdictLedger` on 8011, and the others on 8012 to 8019). Edit it for your machine, then
 register the scheduled task:
 
     .\mcp.ps1 install

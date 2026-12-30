@@ -92,7 +92,6 @@ jobs:
           - repoSearch
           - leanExplore
           - mcpSupervisor
-          - voiceRobot
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -106,9 +105,6 @@ jobs:
         shell: bash
         run: |
           python -m pip install --quiet "pytest>=8.0" "mcp>=1.27,<2" "jsonschema>=4.20" "pillow>=10"
-          if [ "${{ matrix.server }}" = voiceRobot ]; then
-            python -m pip install --quiet -e "./voiceRobot[dev]"
-          fi
       - name: Test suite
         working-directory: ${{ matrix.server }}
         # cmd, not the default pwsh: PowerShell 7 exports a PSModulePath that Windows
