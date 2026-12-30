@@ -90,6 +90,7 @@ jobs:
           - publishRobot
           - reservoirSearch
           - repoSearch
+          - leanExplore
           - mcpSupervisor
           - voiceRobot
     steps:

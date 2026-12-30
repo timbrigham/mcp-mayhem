@@ -290,6 +290,35 @@
       }
     },
     {
+      "_comment": "leanExplore: front door for a LeanExplore search backend in its own Hyper-V VM (GPU share), started on demand and shut down after LEANEXPLORE_IDLE_MINUTES. This process holds no model. The VM's Notes must contain 'leanexplore-backend' or every start and stop is refused. The account needs Hyper-V management rights. Loopback only.",
+      "name": "leanExplore",
+      "host": "127.0.0.1",
+      "port": 8019,
+      "healthPath": "/mcp",
+      "kind": "process",
+      "start": {
+        "exe": "python",
+        "args": [
+          "-m",
+          "leanexplore_server.server"
+        ],
+        "workingDir": "${McpRoot}\\..\\leanExplore",
+        "env": {
+          "PYTHONPATH": "${McpRoot}\\..\\leanExplore",
+          "LEANEXPLORE_VM": "leanexplore",
+          "LEANEXPLORE_URL": "http://leanexplore.mshome.net:8080",
+          "LEANEXPLORE_HOST": "127.0.0.1",
+          "LEANEXPLORE_PORT": "8019"
+        }
+      },
+      "requiredEnv": [],
+      "identity": {
+        "_comment": "cmdlineMatch MUST be unique across servers: 'leanexplore_server.server' neither contains nor is contained in any other entry's match.",
+        "processName": "python*.exe",
+        "cmdlineMatch": "leanexplore_server.server"
+      }
+    },
+    {
       "_comment": "voiceRobot: local text-to-speech read-back of Claude Code replies (Kokoro). Runs from its OWN venv (kokoro-onnx, sounddevice, mcp; pinned in voiceRobot/requirements.lock), so `exe` is that venv's python. Model files stay outside any git work tree. Two doors on one port: POST /speak for the user-settings Stop hook, /mcp for the controls. Loopback only; the server refuses anything else. A venv python is a launcher plus a child, so two processes match the identity: that is expected.",
       "name": "voiceRobot",
       "host": "127.0.0.1",
