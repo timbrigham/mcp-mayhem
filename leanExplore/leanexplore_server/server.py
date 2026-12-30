@@ -121,8 +121,8 @@ _OCR_MAX_BYTES = 40_000_000
 
 
 async def _ocr_route(request: Request, path: str) -> JSONResponse:
-    """OCR for local scripts, in the shape of Ollama's own API. 503 means the service is not
-    available, so stop; any other error is about this one page."""
+    """OCR for local scripts, in the shape of Ollama's own API. 503 means stop. 400, 403 and 413
+    are refused here; Ollama's own errors keep their code."""
     # A web page in the user's browser can reach a loopback port. It sends Origin, a foreign Host, or
     # (an <img> sends neither, and would start the VM) the Sec-Fetch headers that browsers add.
     if any(h == "origin" or h.startswith("sec-fetch-") for h in request.headers) or request.url.hostname not in ("127.0.0.1", "localhost"):
