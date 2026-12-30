@@ -4,6 +4,7 @@ Search over Lean 4 declarations by name or by meaning, from a local copy of
 [LeanExplore](https://www.leanexplore.com/)'s data, shared by every session on this machine.
 
 It is an MCP server for Windows with Hyper-V, reached at `http://127.0.0.1:8019/mcp`.
+[BUILD.md](BUILD.md) says how to build the VM it needs.
 
 LeanExplore is third-party code that holds two language models, about 4 GB of GPU memory in use.
 Here it runs in a container inside its own Hyper-V VM, with a share of the host's graphics card.
@@ -88,21 +89,8 @@ The guest reaches the card by GPU paravirtualization. **Microsoft documents this
 and professional cards, not for Windows 11 with a GeForce card.** Community guides report it working
 there with an Ubuntu 24.04 guest. It works on the machine above.
 
-- **VM:** generation 2, Secure Boot off, fixed 10 GB memory, checkpoints off,
-  `-GuestControlledCacheTypes $true -LowMemoryMappedIoSpace 1GB -HighMemoryMappedIoSpace 32GB`,
-  `Add-VMGpuPartitionAdapter`, and `leanexplore-backend` in its Notes.
-- **Kernel:** Ubuntu 24.04's `linux-image-generic` (6.8), not the cloud image's rolling `azure` one.
-- **Driver:** `backend/build_dxgkrnl.sh` builds `dxgkrnl` from Microsoft's WSL2 kernel source with DKMS.
-- **Libraries:** `System32\lxss\lib` and `Program Files\WSL\lib` go to `/usr/lib/wsl/lib`; the Linux
-  files of the active `DriverStore\FileRepository\nv_disp*` folder go to
-  `/usr/lib/wsl/drivers/<same folder name>`. **Copy both again after every NVIDIA update on the host.**
-- **Service:** `backend/Containerfile` builds the image, `backend/setup_service.sh` runs it. Check the
-  card first with the `torch` build stage and `backend/gputest.py`.
-- **OCR service:** `backend/setup_ocr.sh`. Copy the model's `blobs`, `manifests` and `manifests-v2` files from
-  an Ollama store. Fill `/srv/ocr-cache` as the script says, or the first page after each start takes over
-  a minute.
-- **Boot menu:** set `GRUB_TIMEOUT=0` and `GRUB_RECORDFAIL_TIMEOUT=0`; the cloud image's wait doubled
-  the cold start.
+**[BUILD.md](BUILD.md) has the steps and scripts to build it**, from a stock Ubuntu 24.04 image. The NVIDIA
+files in the VM must be copied again after every NVIDIA update on the host.
 
 Neither container has any network (the VM forwards one port to each), and both have a read-only file
 system, no capabilities, and a memory cap. Data and models are mounted read-only.

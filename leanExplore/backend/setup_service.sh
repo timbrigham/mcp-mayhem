@@ -1,6 +1,6 @@
 #!/bin/bash
 # In the VM, as root: run the container as a service with no network, and pass port 8080 to its
-# socket. Data in /srv/data, models in /srv/models, image `leanexplore` already built.
+# socket. Data in /srv/data, models in /srv/models, image `leanexplore` already built (fetch_data.sh).
 set -euo pipefail
 cat > /etc/systemd/system/leanexplore.service <<'U'
 [Unit]

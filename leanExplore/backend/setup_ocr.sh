@@ -1,10 +1,10 @@
 #!/bin/bash
 # In the VM, as root: run Ollama with one OCR model as a service with no network, and pass port 8081
-# to it. The model store is in /srv/ocr-models, owned by root:
+# to it. Run fetch_ocr.sh first. The model store is in /srv/ocr-models, owned by root:
 # `blobs/`, `manifests/` and `manifests-v2/`. Without the last, Ollama fails on a read-only store.
 # /srv/ocr-cache holds the GPU code that the driver compiles on first use, about 70 s of work. The
 # container cannot write there and works on a copy in memory, as the driver ignores a read-only one.
-# After a driver or image update, fill it again: read a page, then copy /tmp/nv out of the container.
+# After a driver or image update, fill it again: read a page, then run fill_ocr_cache.sh.
 # Ollama listens on TCP only, so the port's proxy is started INSIDE the container's network
 # namespace: the listening socket belongs to the VM, the connection it makes to the container.
 set -euo pipefail
