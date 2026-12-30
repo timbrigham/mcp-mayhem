@@ -5,7 +5,8 @@
 
 Writes OCR.md in that folder, or scan.ocr.md beside scan.pdf, and changes none of your other files.
 Of a PDF only the pages without usable text are read; pdftotext and pdftoppm (Poppler) find and draw
-them. Needs Pillow, and Ollama running on this host with the glm-ocr model. The paper index gives the
+them. Needs Pillow, and the glm-ocr model in Ollama: on this host, or where `ocr_url` in papers.json
+says, such as the leanExplore front door, which runs it in a VM. The paper index gives the
 text of photos by page, and that of a PDF as the pages of the PDF.
 Run it again after adding photos: it reads the new and changed ones (each section carries the SHA-256
 of its photo) and those it could not read before. After an update of the model it reads every photo.
@@ -29,6 +30,7 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -38,7 +40,7 @@ NAME = "OCR.md"
 PDF_MARK = "<!-- pdf-pages v1 -->"
 PDF_SUFFIX = ".ocr.md"
 MODEL = "glm-ocr"
-HOST = "http://127.0.0.1:11434"
+HOST = "http://127.0.0.1:11434"         # unless papers.json has `ocr_url`
 PHOTO_EXT = (".jpg", ".jpeg", ".png")
 # Not read, but counted out loud. Any other file type is passed over without a word.
 OTHER_IMAGE_EXT = (".heic", ".heif", ".tif", ".tiff", ".webp", ".gif", ".bmp", ".avif", ".dng", ".jp2")
@@ -125,18 +127,40 @@ def render(title: str, sections: list[dict]) -> str:
     return "\n".join(out)
 
 
+def _settings() -> dict:
+    home = Path(os.environ.get("REPOSEARCH_HOME") or Path.home() / "repoSearch")
+    try:
+        cfg = json.loads((home / "papers.json").read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:    # never guess: the default would run the model HERE
+        raise SystemExit("papers.json could not be read, so where to run OCR is unknown: %s" % exc)
+    return cfg if isinstance(cfg, dict) else {}
+
+
+def host() -> str:
+    return (_settings().get("ocr_url") or HOST).rstrip("/")
+
+
 def _ask(path: str, body: dict | None = None) -> dict:
-    req = urllib.request.Request(HOST + path, None if body is None else json.dumps(body).encode(),
+    req = urllib.request.Request(host() + path, None if body is None else json.dumps(body).encode(),
                                  {"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=300) as r:
-        return json.load(r)
+    try:
+        with urllib.request.urlopen(req, timeout=300) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as exc:
+        if exc.code != 503:
+            raise
+        # Not about this page: going on would mark every page left as unreadable.
+        raise SystemExit("OCR is not available, so this stopped; run it again to go on: %s"
+                         % exc.read(600).decode("utf-8", "replace"))
 
 
 def model_id() -> str:
     try:
         models = _ask("/api/tags")["models"]
     except OSError as exc:
-        raise SystemExit("Ollama did not answer at %s: start it and run this again (%s)" % (HOST, exc))
+        raise SystemExit("Ollama did not answer at %s: start it and run this again (%s)" % (host(), exc))
     for m in models:
         if m["name"].split(":")[0] == MODEL:
             return "%s@%s" % (m["name"], m["digest"][:12])
@@ -240,11 +264,7 @@ def render_pdf(name: str, sections: list[dict]) -> str:
 
 def _poppler(tool: str) -> str:
     """The one beside the pdftotext that papers.json names, else the first on the path."""
-    home = Path(os.environ.get("REPOSEARCH_HOME") or Path.home() / "repoSearch")
-    try:
-        named = json.loads((home / "papers.json").read_text(encoding="utf-8-sig")).get("pdftotext")
-    except (OSError, ValueError, AttributeError):
-        named = None
+    named = _settings().get("pdftotext")
     exe = (named and shutil.which(tool, path=str(Path(named).parent))) or shutil.which(tool)
     if not exe:
         raise SystemExit("%s was not found: install Poppler" % tool)

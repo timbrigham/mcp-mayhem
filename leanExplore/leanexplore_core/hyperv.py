@@ -109,3 +109,57 @@ class HyperVBackend:
         except (OSError, ValueError) as exc:
             raise DoorError("unavailable", "the LeanExplore service did not answer: %s" % exc,
                             "a retry reaches the service; status() shows its state") from exc
+
+
+class OcrService:
+    """Ollama with one OCR model, in its own container in the same VM.
+
+    ⛔ IT IS NEVER RUN ON THE CPU AND NEVER ON THE HOST INSTEAD. A page takes seconds on the card
+    and minutes without it, so a full card is a refusal that names what is missing."""
+
+    name = "OCR"
+
+    def __init__(self, url: str, gpu_needs_mb: int = 3600, request_timeout: float = 280.0):
+        if not (url or "").startswith("http://"):
+            raise DoorError("config", "LEANEXPLORE_OCR_URL is %r" % url,
+                            "LEANEXPLORE_OCR_URL is the http:// address of the OCR service in the VM")
+        # Measured 2026-12-30: 3,437 MB on the host, two runs, on Windows and in the VM alike.
+        self.url, self.gpu_needs_mb = url.rstrip("/"), gpu_needs_mb
+        self.request_timeout = request_timeout
+
+    def _open(self, path: str, body: Optional[dict], timeout: float):
+        # Ollama answers 403 unless it is addressed as localhost (its guard against web pages).
+        return _OPENER.open(urllib.request.Request(
+            self.url + path, None if body is None else json.dumps(body).encode("utf-8"),
+            {"Content-Type": "application/json", "Host": "localhost"}), timeout=timeout)
+
+    def _get(self, path: str) -> Optional[dict]:
+        try:
+            with self._open(path, None, 5) as r:
+                out = json.load(r)
+            return out if isinstance(out, dict) else None
+        except (OSError, ValueError):
+            return None
+
+    def health(self) -> Optional[dict]:
+        return {"ready": True} if (self._get("/api/tags") or {}).get("models") else None
+
+    def check_room(self, gpu_free_mb) -> None:
+        if (self._get("/api/ps") or {}).get("models"):
+            return                              # loaded already, so its memory is counted as used
+        free = gpu_free_mb()
+        if free is not None and free < self.gpu_needs_mb:
+            raise DoorError("unavailable", "the card has %d MB free and the OCR model needs %d"
+                            % (free, self.gpu_needs_mb),
+                            "another program lets go of the card; search does so when idle")
+
+    def post(self, path: str, body: Optional[dict]) -> tuple[int, dict]:
+        """(HTTP status, answer). Ollama's own refusal of one page is an answer, not an outage."""
+        try:
+            with self._open(path, body, self.request_timeout) as r:
+                return 200, json.load(r)
+        except urllib.error.HTTPError as exc:
+            return exc.code, {"error": exc.read(400).decode("utf-8", "replace")}
+        except (OSError, ValueError) as exc:
+            raise DoorError("unavailable", "the OCR service did not answer: %s" % exc,
+                            "a retry reaches the service; status() shows its state") from exc

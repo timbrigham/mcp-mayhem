@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import threading
 import time
+from collections import Counter
 from typing import Any, Callable, Optional
 
 
@@ -23,7 +24,8 @@ class DoorError(Exception):
 
 
 class Door:
-    """One backend shared by every caller.
+    """One VM shared by every caller. It holds the search service (`backend` itself, which is also
+    the VM) and can hold others, such as OCR; a call on any of them keeps the VM up.
 
     `_life` serialises starting and stopping. A call is counted in flight BEFORE `_life` is
     released, so the idle check can never stop the VM between "it is up" and "the request
@@ -42,7 +44,7 @@ class Door:
         self._clock, self._sleep = clock, sleep
         self._life = threading.Lock()
         self._count = threading.Lock()
-        self._inflight = 0
+        self._busy: Counter = Counter()         # calls in flight, per service
         # Process start counts as use: a VM left running by a front door that died is stopped
         # one idle period after the next one starts, instead of holding its memory forever.
         self._last_used = clock()
@@ -52,32 +54,40 @@ class Door:
 
     # -- calls ---------------------------------------------------------------------------------
 
-    def call(self, path: str, body: dict) -> dict:
+    def call(self, path: str, body: Optional[dict], service: Any = None) -> Any:
+        service = service or self.backend
         with self._life:
-            self._ensure_up()
+            self._ensure_up(service)
+            if service is not self.backend:
+                service.check_room(self.backend.gpu_free_mb)
             with self._count:
-                self._inflight += 1
+                self._busy[service] += 1
         try:
-            return self.backend.post(path, body)
+            return service.post(path, body)
         finally:
             with self._count:
-                self._inflight -= 1
+                self._busy[service] -= 1
                 self._last_used = self._clock()
 
-    def _ensure_up(self) -> None:
-        health = self.backend.health()
-        if health and health.get("ready"):
+    def _ready(self, service: Any, health: Optional[dict]) -> bool:
+        if not (health and health.get("ready")):
+            return False
+        if service is self.backend:
             self.identity = health
+        return True
+
+    def _ensure_up(self, service: Any) -> None:
+        if self._ready(service, service.health()):
             return
-        if self._inflight:
+        if self._busy[service]:
             return      # busy, not dead: another call is being served, so just queue behind it
         began = self._clock()
         while True:
             state = self.backend.state()
             if state == "Off":
                 self.backend.start()
-            health = self.backend.health()
-            if health and not health.get("ready"):
+            health = service.health()
+            if service is self.backend and health and not health.get("ready"):
                 # The service is up with no model loaded. Where they go is decided NOW, from what
                 # the card has free on the HOST: the guest cannot be relied on to see Ollama.
                 free = self.backend.gpu_free_mb()
@@ -86,15 +96,15 @@ class Door:
                                            "gpu_needs_mb": self.gpu_needs_mb}
                 self.backend.post("/load", {"device": device})
                 health = self.backend.health()
-            if health and health.get("ready"):
-                self.identity = health
+            if self._ready(service, health):
                 self.last_start_seconds = round(self._clock() - began, 1)
                 return
             if self._clock() - began > self.start_timeout:
                 raise DoorError(
                     "unavailable",
-                    "the LeanExplore VM is %r but its search service was not ready after %d s"
-                    % (state, self.start_timeout),
+                    "the VM is %r but its %s service was not ready after %d s"
+                    % (state, "search" if service is self.backend else service.name,
+                       self.start_timeout),
                     "status() shows the backend ready; a retry waits for it again")
             self._sleep(1.0)
 
@@ -102,7 +112,7 @@ class Door:
 
     def idle_for(self) -> float:
         with self._count:
-            return 0.0 if self._inflight else self._clock() - self._last_used
+            return 0.0 if self._busy.total() else self._clock() - self._last_used
 
     def stop_if_idle(self) -> bool:
         """Shut down after `idle_seconds` without a call. True when this call did it."""
@@ -131,16 +141,17 @@ class Door:
 
     # -- status --------------------------------------------------------------------------------
 
-    def status(self) -> dict:
+    def status(self, ocr: Any = None) -> dict:
         """Never starts the VM."""
         state = self.backend.state()
         health = self.backend.health() if state == "Running" else None
         if health and health.get("ready"):
             self.identity = health
         with self._count:
-            inflight = self._inflight
+            inflight = self._busy.total()
         return {"vm": self.backend.name, "vm_state": state,
                 "ready": bool(health and health.get("ready")), "in_flight": inflight,
+                "ocr_ready": None if ocr is None else bool(state == "Running" and ocr.health()),
                 "idle_seconds": round(self.idle_for()), "stops_after_seconds": self.idle_seconds,
                 "device": (health or {}).get("device"),
                 "last_device_choice": self.last_device_choice,

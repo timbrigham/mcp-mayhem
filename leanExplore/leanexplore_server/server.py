@@ -7,6 +7,7 @@ Run:
     # LEANEXPLORE_IDLE_MINUTES   default 10
     # LEANEXPLORE_START_TIMEOUT  seconds, default 300
     # LEANEXPLORE_GPU_NEEDS_MB   default 5000; with less free on the card, models load on the CPU
+    # LEANEXPLORE_OCR_URL        optional: an OCR service in the same VM, e.g. http://<vm-name>.mshome.net:8081
     # LEANEXPLORE_HOST (default 127.0.0.1, loopback only), LEANEXPLORE_PORT (default 8019)
 
 ⛔ THE HTTP CALL LOG IS FORCED OFF, NOT LEFT TO ENV. A query can describe unpublished work, and
@@ -31,6 +32,8 @@ import anyio.to_thread
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 from pydantic import Field
+from starlette.requests import Request
+from starlette.responses import JSONResponse
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -39,7 +42,7 @@ from mcpcommon.calllog import serve as _serve_with_call_log  # noqa: E402
 from mcpcommon.iserror import install as _install_is_error, install_resource_classification  # noqa: E402
 
 from leanexplore_core.door import Door, DoorError  # noqa: E402
-from leanexplore_core.hyperv import HyperVBackend  # noqa: E402
+from leanexplore_core.hyperv import HyperVBackend, OcrService  # noqa: E402
 from leanexplore_server.results import FieldResult, SearchSummaryResult, StatusResult  # noqa: E402
 
 HERE = Path(__file__).resolve().parents[1]
@@ -99,6 +102,59 @@ def door() -> Door:
                          idle_seconds=idle, start_timeout=timeout,
                          gpu_needs_mb=needs)
         return _door
+
+
+_ocr: Optional[OcrService] = None
+
+
+def ocr() -> Optional[OcrService]:
+    global _ocr
+    url = os.environ.get("LEANEXPLORE_OCR_URL")
+    if _ocr is None and url:
+        _ocr = OcrService(url)
+    return _ocr
+
+
+# What may pass to Ollama, and nothing else: no pulling, creating or deleting of models.
+_OCR_KEYS = ("model", "prompt", "images", "options")
+_OCR_MAX_BYTES = 40_000_000
+
+
+async def _ocr_route(request: Request, path: str) -> JSONResponse:
+    """OCR for local scripts, in the shape of Ollama's own API. 503 means the service is not
+    available, so stop; any other error is about this one page."""
+    # A web page in the user's browser can reach a loopback port. It sends Origin, or a foreign Host.
+    if request.headers.get("origin") or request.url.hostname not in ("127.0.0.1", "localhost"):
+        return JSONResponse({"error": "local programs only"}, 403)
+    body = None
+    if request.method == "POST":
+        if int(request.headers.get("content-length") or _OCR_MAX_BYTES + 1) > _OCR_MAX_BYTES:
+            return JSONResponse({"error": "the request is over %d bytes" % _OCR_MAX_BYTES}, 413)
+        try:
+            sent = await request.json()
+            body = {**{k: sent[k] for k in _OCR_KEYS if k in sent}, "stream": False}
+        except (ValueError, TypeError):
+            return JSONResponse({"error": "the body is not a JSON object"}, 400)
+    try:
+        service = ocr()
+        if service is None:
+            raise DoorError("config", "no OCR service is set up", "LEANEXPLORE_OCR_URL is set")
+        code, out = await anyio.to_thread.run_sync(
+            functools.partial(door().call, path, body, service))
+        return JSONResponse(out, code)
+    except DoorError as exc:
+        return JSONResponse({"error": str(exc), "error_type": exc.error_type,
+                             "satisfied_when": exc.satisfied_when}, 503)
+
+
+@mcp.custom_route("/ocr/api/tags", methods=["GET"])
+async def _ocr_tags(request: Request) -> JSONResponse:
+    return await _ocr_route(request, "/api/tags")
+
+
+@mcp.custom_route("/ocr/api/generate", methods=["POST"])
+async def _ocr_generate(request: Request) -> JSONResponse:
+    return await _ocr_route(request, "/api/generate")
 
 
 def source_of(identity: Optional[dict]) -> Optional[dict]:
@@ -193,11 +249,11 @@ for _args in (
 @mcp.tool(title="Backend status", annotations=ToolAnnotations(title="Backend status", **_READ))
 async def status() -> StatusResult:
     """The VM's state, whether search is ready, which device holds the models, time since the
-    last call, and the data version. Never starts the backend. `source` is null until it has answered once since this server
+    last call, whether OCR answers (null when none is set up), and the data version. Never starts the backend. `source` is null until it has answered once since this server
     started."""
     def read() -> dict:
         d = door()
-        return {**d.status(), "source": source_of(d.identity)}
+        return {**d.status(ocr()), "source": source_of(d.identity)}
     return await _guard(read)
 
 

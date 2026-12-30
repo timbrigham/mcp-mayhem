@@ -32,6 +32,24 @@ All read-only. `search_summary` first, then one field at a time by id.
 Every answer carries `source`: the package version and the date of the data. Quote the date with
 any "not found".
 
+## OCR in the same VM
+
+The VM can hold a second container: [Ollama](https://ollama.com/) with one OCR model. The front door
+passes on two of Ollama's own calls, `GET /ocr/api/tags` and `POST /ocr/api/generate`, so a script that
+talks to Ollama only needs another base address: `http://127.0.0.1:8019/ocr`. `repoSearch`'s OCR command
+takes it as `ocr_url` in `papers.json`.
+
+Either service starts the VM, and it stays up until both have been idle. A page being read counts as use.
+
+- **Card too full for the model:** the call is refused with 503 and the reason. OCR never moves to the CPU.
+- **503 means stop**; any other error is about that one page.
+- **No other Ollama call passes**, so nothing can be pulled or deleted. Requests from web pages are refused.
+
+**Measured 2026-12-30** with `glm-ocr`, 4 photos and 4 scanned pages, against the same Ollama version and
+model directly on Windows: the same words on all 8 pages in the first run of each. A second run of either
+can differ in a few words on a page. A page took 4 to 9 s in the VM and 3 to 6 s on Windows, and the model
+adds 3.4 GB to the host's GPU use in both.
+
 ## How it behaves
 
 - **First call after a quiet spell** waits for the VM to boot and the models to load.
@@ -49,6 +67,7 @@ any "not found".
 |---|---|
 | `LEANEXPLORE_VM` | VM name (letters, digits, `-`, `_`) |
 | `LEANEXPLORE_URL` | the service in it, e.g. `http://<vm-name>.mshome.net:8080` |
+| `LEANEXPLORE_OCR_URL` | optional: the OCR service, e.g. `http://<vm-name>.mshome.net:8081` |
 | `LEANEXPLORE_IDLE_MINUTES` | default 10 |
 | `LEANEXPLORE_START_TIMEOUT` | seconds, default 300 |
 | `LEANEXPLORE_GPU_NEEDS_MB` | default 5000 |
@@ -72,11 +91,14 @@ there with an Ubuntu 24.04 guest. It works on the machine above.
   `/usr/lib/wsl/drivers/<same folder name>`. **Copy both again after every NVIDIA update on the host.**
 - **Service:** `backend/Containerfile` builds the image, `backend/setup_service.sh` runs it. Check the
   card first with the `torch` build stage and `backend/gputest.py`.
+- **OCR service:** `backend/setup_ocr.sh`. Copy the model's `blobs`, `manifests` and `manifests-v2` files from
+  an Ollama store. Fill `/srv/ocr-cache` as the script says, or the first page after each start takes over
+  a minute.
 - **Boot menu:** set `GRUB_TIMEOUT=0` and `GRUB_RECORDFAIL_TIMEOUT=0`; the cloud image's wait doubled
   the cold start.
 
-The container has no network at all (it answers on a unix socket that the VM forwards), a read-only
-file system, no capabilities, and a memory cap. Data and models are mounted read-only.
+Neither container has any network (the VM forwards one port to each), and both have a read-only file
+system, no capabilities, and a memory cap. Data and models are mounted read-only.
 
 ## Tests
 

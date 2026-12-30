@@ -104,7 +104,8 @@ under copyright, keep that folder private.
 
 Run from this folder, with [Ollama](https://ollama.com/) running, the second command reads the `.jpg` and
 `.png` photos in one folder with the `glm-ocr` model on this computer, and writes the text to `OCR.md`
-in that folder. It needs Pillow. For the pages to be searchable, the folder must be one that
+in that folder. It needs Pillow. To run the model somewhere else, such as in
+[leanExplore](../leanExplore/README.md)'s VM, give its address as `ocr_url` in `papers.json`. For the pages to be searchable, the folder must be one that
 `papers.json` names, or a subfolder of one. Images of other common types, such as
 `.heic`, are skipped, and a message gives their number and one name.
 

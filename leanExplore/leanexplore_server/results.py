@@ -35,6 +35,7 @@ class StatusResult(Result, total=False):
     vm_state: str
     ready: bool
     in_flight: int
+    ocr_ready: Optional[bool]
     idle_seconds: int
     stops_after_seconds: float
     device: Optional[str]

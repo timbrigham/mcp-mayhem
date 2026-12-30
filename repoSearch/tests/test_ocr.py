@@ -336,3 +336,59 @@ def test_one_bad_pdf_does_not_stop_the_others(tmp_path):
         return []
     bad = ocr.run_pdfs([tmp_path / n for n in ("a.pdf", "b.pdf", "c.pdf")], one)
     assert seen == ["a.pdf", "b.pdf", "c.pdf"] and len(bad) == 2
+
+
+def _serve(code, out):
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    class H(BaseHTTPRequestHandler):
+        hits = 0
+
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            H.hits += 1
+            self.rfile.read(int(self.headers["Content-Length"]))
+            data = json.dumps(out).encode()
+            self.send_response(code)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+    h = HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=h.serve_forever, daemon=True).start()
+    return h, H
+
+
+def test_the_model_is_asked_where_papers_json_says(tmp_path, monkeypatch):
+    monkeypatch.setenv("REPOSEARCH_HOME", str(tmp_path))
+    assert ocr.host() == ocr.HOST
+    h, _ = _serve(200, {"ok": 1})
+    (tmp_path / "papers.json").write_text('{"ocr_url": "http://127.0.0.1:%d/ocr/"}' % h.server_port)
+    assert ocr.host().endswith("/ocr") and ocr._ask("/x", {}) == {"ok": 1}
+    h.shutdown()
+    (tmp_path / "papers.json").write_text("{broken")
+    with pytest.raises(SystemExit, match="papers.json"):    # not the default, silently
+        ocr.host()
+
+
+def test_a_service_that_is_not_available_stops_the_job(folder, tmp_path_factory, monkeypatch):
+    """Else a full graphics card would mark a whole book as unreadable, one page at a time."""
+    from PIL import Image
+    home = tmp_path_factory.mktemp("home")
+    monkeypatch.setenv("REPOSEARCH_HOME", str(home))
+    for p in folder.glob("*.jpg"):
+        Image.new("RGB", (20, 20), "white").save(p)
+    for code, hits in ((503, 1), (500, 12)):    # 500 is about one page: 3 photos, 4 parts tried
+        h, H = _serve(code, {"error": "the card is full"})
+        (home / "papers.json").write_text('{"ocr_url": "http://127.0.0.1:%d"}' % h.server_port)
+        if code == 503:
+            with pytest.raises(SystemExit, match="card is full"):
+                run(folder, "T", model="m@1")
+            assert not (folder / "OCR.md").exists()
+        else:
+            assert len(run(folder, "T", model="m@1")) == 3
+        h.shutdown()
+        assert H.hits <= hits and (H.hits == 1) == (code == 503)
