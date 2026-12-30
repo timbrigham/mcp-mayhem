@@ -127,6 +127,10 @@ def render(title: str, sections: list[dict]) -> str:
     return "\n".join(out)
 
 
+class NotAvailable(SystemExit):
+    """The OCR service cannot be used now, which is about no page and no file: the job stops."""
+
+
 def _settings() -> dict:
     home = Path(os.environ.get("REPOSEARCH_HOME") or Path.home() / "repoSearch")
     try:
@@ -135,7 +139,9 @@ def _settings() -> dict:
         return {}
     except (OSError, ValueError) as exc:    # never guess: the default would run the model HERE
         raise SystemExit("papers.json could not be read, so where to run OCR is unknown: %s" % exc)
-    return cfg if isinstance(cfg, dict) else {}
+    if not isinstance(cfg, dict):
+        raise SystemExit("papers.json is not a JSON object, so where to run OCR is unknown")
+    return cfg
 
 
 def host() -> str:
@@ -152,7 +158,7 @@ def _ask(path: str, body: dict | None = None) -> dict:
         if exc.code != 503:
             raise
         # Not about this page: going on would mark every page left as unreadable.
-        raise SystemExit("OCR is not available, so this stopped; run it again to go on: %s"
+        raise NotAvailable("OCR is not available, so this stopped; run it again to go on: %s"
                          % exc.read(600).decode("utf-8", "replace"))
 
 
@@ -344,6 +350,8 @@ def run_pdfs(pdfs: list[Path], one=run_pdf) -> list[str]:
     for p in pdfs:
         try:
             bad += one(p)
+        except NotAvailable:
+            raise
         except (Exception, SystemExit) as exc:      # noqa: BLE001
             bad.append("%s: %s" % (p.name, exc))
             print("STOPPED", bad[-1], flush=True)

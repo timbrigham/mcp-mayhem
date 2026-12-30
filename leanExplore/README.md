@@ -3,10 +3,13 @@
 Search over Lean 4 declarations by name or by meaning, from a local copy of
 [LeanExplore](https://www.leanexplore.com/)'s data, shared by every session on this machine.
 
+It is an MCP server for Windows with Hyper-V, reached at `http://127.0.0.1:8019/mcp`.
+
 LeanExplore is third-party code that holds two language models, about 4 GB of GPU memory in use.
 Here it runs in a container inside its own Hyper-V VM, with a share of the host's graphics card.
 A small front door on the host starts that VM when a search arrives and shuts it down after ten
-idle minutes, which returns the GPU memory whatever the code inside does.
+idle minutes, which returns the GPU memory without relying on the code in the container to let it go.
+The shutdown is a normal guest shutdown; one that fails is tried again and shown in `status`.
 
 **Measured 2026-12-30** (RTX 4070 SUPER, Windows 11 Pro, 10 GB VM):
 
@@ -29,21 +32,25 @@ All read-only. `search_summary` first, then one field at a time by id.
 | `get_description` | an AI-written description; not evidence of what the declaration states |
 | `status` | VM state, which device holds the models, idle time; never starts the VM |
 
-Every answer carries `source`: the package version and the date of the data. Quote the date with
+Every search result and field carries `source`: the package version and the date of the data. Quote the date with
 any "not found".
 
 ## OCR in the same VM
 
 The VM can hold a second container: [Ollama](https://ollama.com/) with one OCR model. The front door
-passes on two of Ollama's own calls, `GET /ocr/api/tags` and `POST /ocr/api/generate`, so a script that
-talks to Ollama only needs another base address: `http://127.0.0.1:8019/ocr`. `repoSearch`'s OCR command
+passes on two of Ollama's own calls, `GET /ocr/api/tags` and `POST /ocr/api/generate`, at
+`http://127.0.0.1:8019/ocr`. Of a generate call only `model`, `prompt`, `images` and `options` pass, and
+the answer is never streamed. `repoSearch`'s OCR command
 takes it as `ocr_url` in `papers.json`.
 
 Either service starts the VM, and it stays up until both have been idle. A page being read counts as use.
 
-- **Card too full for the model:** the call is refused with 503 and the reason. OCR never moves to the CPU.
-- **503 means stop**; any other error is about that one page.
-- **No other Ollama call passes**, so nothing can be pulled or deleted. Requests from web pages are refused.
+- **Card too full for the model:** the call is refused with 503 and the reason, also when the free memory
+  cannot be read. Which device Ollama then uses is not checked.
+- **503 means the service is not available**, so a script should stop. 403 and 413 are the front door's
+  own refusals; other errors come from Ollama.
+- **No other Ollama call passes**, so nothing can be pulled or deleted this way. Requests that carry a
+  browser's headers are refused.
 
 **Measured 2026-12-30** with `glm-ocr`, 4 photos and 4 scanned pages, against the same Ollama version and
 model directly on Windows: the same words on all 8 pages in the first run of each. A second run of either
@@ -56,8 +63,8 @@ adds 3.4 GB to the host's GPU use in both.
 - **Card already busy** (less than `LEANEXPLORE_GPU_NEEDS_MB` free on the host when the models load):
   the models go on the CPU until the next shutdown. `status` shows which device is in use, read
   from the model itself.
-- **Queries stay here.** The HTTP call log is forced off, and the container's service never logs or
-  returns request text in an error.
+- **Queries stay here.** The HTTP call log is forced off, and the service in `backend/serve.py` never
+  logs request text or returns it in an error.
 - **Other VMs are safe.** The VM's Notes must contain `leanexplore-backend`; without it, every
   start and stop is refused.
 
@@ -99,6 +106,14 @@ there with an Ubuntu 24.04 guest. It works on the machine above.
 
 Neither container has any network (the VM forwards one port to each), and both have a read-only file
 system, no capabilities, and a memory cap. Data and models are mounted read-only.
+
+**What this does not cover.** The VM itself is on a network, and its two ports have no password, so
+anything that can reach the VM can call the services without the front door. The containers also talk to
+the host's graphics driver, which is part of what they could attack.
+
+## Run
+
+    python -m leanexplore_server.server
 
 ## Tests
 

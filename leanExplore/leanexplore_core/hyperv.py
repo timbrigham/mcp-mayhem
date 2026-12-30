@@ -114,8 +114,8 @@ class HyperVBackend:
 class OcrService:
     """Ollama with one OCR model, in its own container in the same VM.
 
-    ⛔ IT IS NEVER RUN ON THE CPU AND NEVER ON THE HOST INSTEAD. A page takes seconds on the card
-    and minutes without it, so a full card is a refusal that names what is missing."""
+    ⛔ NEVER ON THE HOST INSTEAD, AND NOT STARTED WITHOUT ROOM ON THE CARD. A page takes seconds there
+    and minutes on the CPU, so a full card, or one that cannot be read, is a refusal."""
 
     name = "OCR"
 
@@ -148,7 +148,10 @@ class OcrService:
         if (self._get("/api/ps") or {}).get("models"):
             return                              # loaded already, so its memory is counted as used
         free = gpu_free_mb()
-        if free is not None and free < self.gpu_needs_mb:
+        if free is None:
+            raise DoorError("unavailable", "the card's free memory could not be read",
+                            "nvidia-smi answers on the host")
+        if free < self.gpu_needs_mb:
             raise DoorError("unavailable", "the card has %d MB free and the OCR model needs %d"
                             % (free, self.gpu_needs_mb),
                             "another program lets go of the card; search does so when idle")

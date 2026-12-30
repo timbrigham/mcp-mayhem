@@ -1,7 +1,7 @@
 [project]
 name = "leanexplore-door"
 version = "0.1.0"
-description = "Always-on MCP front door for a LeanExplore search backend that runs in its own VM and is suspended when idle."
+description = "Always-on MCP front door for a LeanExplore search backend that runs in its own VM and is shut down when idle."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = []

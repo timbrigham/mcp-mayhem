@@ -111,13 +111,13 @@ def test_search_in_flight_does_not_hide_that_ocr_is_not_up(web):
 
 
 @pytest.mark.parametrize("free, loaded, code", [(3599, False, 503), (3600, False, 200),
-                                                (100, True, 200), (None, False, 200)])
+                                                (100, True, 200), (None, False, 503)])
 def test_a_full_card_is_a_refusal_unless_the_model_is_already_on_it(web, free, loaded, code):
     web.vm.free, Ollama.loaded = free, loaded
     r = web.post("/ocr/api/generate", json={"model": "m"})
     assert r.status_code == code and bool(Ollama.seen) == (code == 200)
     if code == 503:
-        assert "3599 MB free" in r.json()["error"] and r.json()["satisfied_when"]
+        assert ("3599 MB free" if free else "could not be read") in r.json()["error"] and r.json()["satisfied_when"]
 
 
 def test_a_page_that_ollama_refuses_is_not_an_outage(web):
@@ -126,7 +126,8 @@ def test_a_page_that_ollama_refuses_is_not_an_outage(web):
     assert r.status_code == 500 and "looping" in r.json()["error"]
 
 
-@pytest.mark.parametrize("headers", [{"Origin": "https://evil.example"}, {"Host": "evil.example"}])
+@pytest.mark.parametrize("headers", [{"Origin": "https://evil.example"}, {"Host": "evil.example"},
+                                     {"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Dest": "image"}])
 def test_a_web_page_in_a_browser_cannot_use_it(web, headers):
     assert web.get("/ocr/api/tags", headers=headers).status_code == 403
     assert web.vm.starts == 0

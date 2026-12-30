@@ -362,6 +362,17 @@ def _serve(code, out):
     return h, H
 
 
+def test_a_service_that_is_not_available_stops_the_other_pdfs_too(tmp_path):
+    asked = []
+
+    def one(p):
+        asked.append(p)
+        raise ocr.NotAvailable("full")
+    with pytest.raises(SystemExit):
+        ocr.run_pdfs([tmp_path / "a.pdf", tmp_path / "b.pdf"], one)
+    assert len(asked) == 1
+
+
 def test_the_model_is_asked_where_papers_json_says(tmp_path, monkeypatch):
     monkeypatch.setenv("REPOSEARCH_HOME", str(tmp_path))
     assert ocr.host() == ocr.HOST
@@ -369,6 +380,9 @@ def test_the_model_is_asked_where_papers_json_says(tmp_path, monkeypatch):
     (tmp_path / "papers.json").write_text('{"ocr_url": "http://127.0.0.1:%d/ocr/"}' % h.server_port)
     assert ocr.host().endswith("/ocr") and ocr._ask("/x", {}) == {"ok": 1}
     h.shutdown()
+    (tmp_path / "papers.json").write_text("[]")
+    with pytest.raises(SystemExit, match="papers.json"):
+        ocr.host()
     (tmp_path / "papers.json").write_text("{broken")
     with pytest.raises(SystemExit, match="papers.json"):    # not the default, silently
         ocr.host()
